@@ -178,4 +178,60 @@ class HostDestructiveWipeProviderTest {
         assertNotNull(outcome.reason)
         assertTrue(outcome.reason!!.contains("was not issued"), outcome.reason!!)
     }
+
+    @Test
+    fun `android 16 Device Owner Type -1 cache line is never misread as active device owner`() {
+        val android16ColorOsDump = """
+            Enabled Device Admins (User 0, provisioningState: 0):
+            Device state cache:
+              Device Owner Type: -1
+              Has PO:
+        """.trimIndent()
+
+        assertFalse(HostDestructiveWipeProvider.parseDeviceOwnerPresent(android16ColorOsDump))
+        assertTrue(HostDestructiveWipeProvider.parseDeviceOwnerPresent(ownerPresent))
+        assertFalse(HostDestructiveWipeProvider.parseDeviceOwnerPresent(ownerAbsent))
+    }
+
+    @Test
+    fun `cryptographic erase refuses when agent is not active device owner on OPPO Android 16`() {
+        val (eligibility, reason) = provider(
+            "pm list packages" to agentPresent,
+            "dumpsys device_policy" to "Device state cache:\n  Device Owner Type: -1\n",
+            "getprop ro.crypto.state" to "encrypted\n",
+            "getprop ro.crypto.type" to "file\n",
+            "getprop ro.build.version.sdk" to "36\n",
+            "getprop ro.product.manufacturer" to "OPPO\n",
+            "dumpsys account" to "  Accounts: 7\n    Account {name=a@example.com, type=com.google}\n",
+        ).preflight(cyvra.mobile.core.SanitizationMethodType.PURGE_CRYPTOGRAPHIC_ERASE)
+
+        assertEquals(WipeEligibility.NOT_ELIGIBLE, eligibility)
+        assertTrue(reason.contains("not the device owner"), reason)
+        assertTrue(reason.contains("7 active account"), reason)
+    }
+
+    @Test
+    fun `trigger returns NOT_ISSUED when receiver reports FAILED_NOT_DEVICE_OWNER`() {
+        val runner = ProcessRunner { command, _ ->
+            val cmd = command.joinToString(" ")
+            when {
+                cmd.contains("pm list packages") ->
+                    DefaultProcessExecutionResult(0, agentPresent, "")
+                cmd.contains("-a com.cyvra.sanitization.ARM") ->
+                    DefaultProcessExecutionResult(0, """Broadcast completed: result=-1, data="{"status":"ARMED"}"""", "")
+                cmd.contains("-a com.cyvra.sanitization.WIPE") ->
+                    DefaultProcessExecutionResult(
+                        0,
+                        """Broadcast completed: result=2, data="{"status":"FAILED_NOT_DEVICE_OWNER","error":"Not active Device Owner"}"""",
+                        "",
+                    )
+                else -> DefaultProcessExecutionResult(0, "", "")
+            }
+        }
+        val outcome = HostDestructiveWipeProvider(AdbClient(File("/mock/adb"), runner), "s")
+            .trigger(sessionUuid = "sess-oppo", operationId = "op-oppo")
+
+        assertEquals(WipeTriggerOutcome.NOT_ISSUED, outcome.outcome)
+        assertTrue(outcome.reason.orEmpty().contains("FAILED_NOT_DEVICE_OWNER"), outcome.reason.orEmpty())
+    }
 }

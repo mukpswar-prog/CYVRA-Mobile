@@ -9,6 +9,7 @@ mod commands;
 mod force_clean;
 mod host_process;
 mod ledger;
+mod updater;
 
 /// Console entry point used by the packaging gate and the installer preflight.
 ///
@@ -59,7 +60,9 @@ pub fn run() {
             commands::force_clean_redact_view,
             commands::force_clean_attestation,
             commands::open_reports_folder,
-            commands::get_reports_folder_path
+            commands::get_reports_folder_path,
+            commands::check_for_updates,
+            commands::install_available_update
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

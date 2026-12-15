@@ -53,6 +53,10 @@ class AdbClient(
         return executeAdb(listOf("-s", serial, "install", "-r", "-t", apkFile.absolutePath), timeoutMs)
     }
 
+    fun rebootRecovery(serial: String, timeoutMs: Long = 30_000L): ProcessExecutionResult {
+        return executeAdb(listOf("-s", serial, "reboot", "recovery"), timeoutMs)
+    }
+
     private fun executeAdb(args: List<String>, timeoutMs: Long = defaultTimeoutMs): ProcessExecutionResult {
         val fullCommand = listOf(adbBinary.absolutePath) + args
         return processRunner.execute(fullCommand, timeoutMs)

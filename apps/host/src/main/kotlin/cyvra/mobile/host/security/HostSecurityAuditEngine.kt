@@ -49,9 +49,16 @@ class HostSecurityAuditEngine {
             "cat /proc/sys/kernel/random/boot_id",
             "df",
             "pm list packages",
+            "pm list users",
             "cmd recovery wipe-data",
             // Governed Device-Owner provisioning restricted strictly to CYVRA SanitizationAdmin
             "dpm set-device-owner com.cyvra.sanitization/.SanitizationAdmin",
+            // Governed Settings screen helpers for Multi-OEM operator-guided sanitization setup
+            "am start -a android.settings.SYNC_SETTINGS",
+            "am start -a android.settings.USER_SETTINGS",
+            "am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
+            "am start -a android.settings.FACTORY_RESET",
+            "am start -a android.settings.PRIVACY_SETTINGS",
             // Added 14-Oct for PUR-004. This is deliberately the full component
             // address rather than the bare `am broadcast`, which would let any
             // broadcast on the device be issued. Scoped to the CYVRA sanitization
@@ -60,8 +67,10 @@ class HostSecurityAuditEngine {
             // validateAdbCommandSafety, so this cannot be extended into an
             // injection by appending `;` or a pipe.
             "am broadcast -n com.cyvra.sanitization/",
+            "am broadcast --include-stopped-packages -f 0x01000020 -n com.cyvra.sanitization/",
             "am broadcast -n co.in.cyvra.mobile/",
             "am broadcast -a co.in.cyvra.mobile.",
+            "am broadcast --include-stopped-packages -f 0x01000020 -a co.in.cyvra.mobile.",
         )
     }
 

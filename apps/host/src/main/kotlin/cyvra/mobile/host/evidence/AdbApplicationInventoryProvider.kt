@@ -84,11 +84,16 @@ class AdbApplicationInventoryProvider(
             limitations += FILTER_STATE_LIMITATION
         }
 
-        // 3. Per-package metadata via bulk dumpsys with graceful per-package fallback.
-        // Reading all package blocks in a single bulk dumpsys invocation avoids hundreds of slow sequential ADB roundtrips.
-        val bulkDumpsys = adbClient.runShell(serial, "dumpsys package packages")
-        val bulkBlocks = if (bulkDumpsys.isSuccess && bulkDumpsys.stdout.isNotBlank()) {
-            parseAllPackageBlocks(bulkDumpsys.stdout)
+        // 3. Per-package metadata via bulk dumpsys for real device inventories (> 5 packages)
+        //    with graceful per-package fallback. Reading all package blocks in one bulk dumpsys
+        //    invocation avoids hundreds of slow sequential ADB roundtrips (1.8s vs 134s).
+        val bulkBlocks = if (parsed.packages.size > 5) {
+            val bulkDumpsys = adbClient.runShell(serial, "dumpsys package packages")
+            if (bulkDumpsys.isSuccess && bulkDumpsys.stdout.isNotBlank()) {
+                parseAllPackageBlocks(bulkDumpsys.stdout)
+            } else {
+                emptyMap()
+            }
         } else {
             emptyMap()
         }

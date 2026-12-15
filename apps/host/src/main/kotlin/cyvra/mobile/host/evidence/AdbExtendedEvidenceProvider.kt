@@ -118,6 +118,34 @@ class AdbExtendedEvidenceProvider(
         return raw
     }
 
+    /**
+     * Parses display refresh rate accurately across Android 8 through Android 16 (API 26–36).
+     * Avoids matching `uniqueId="local:4627039422300187648"` which contains a trailing colon
+     * on the same Android 16 `DisplayDeviceInfo` line as `fps=`.
+     */
+    private fun parseDisplayRefreshRate(stdout: String): String? {
+        val patterns = listOf(
+            Regex("""renderFrameRate\s+(\d+(?:\.\d+)?)"""),
+            Regex("""mActiveSfDisplayMode=.*?peakRefreshRate=(\d+(?:\.\d+)?)"""),
+            Regex("""peakRefreshRate=(\d+(?:\.\d+)?)"""),
+            Regex("""\bfps=(\d+(?:\.\d+)?)"""),
+            Regex("""(\d+(?:\.\d+)?)\s*fps\b""", RegexOption.IGNORE_CASE),
+        )
+        for (pattern in patterns) {
+            val match = pattern.find(stdout)
+            val rate = match?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+            if (rate != null && rate in 15.0..480.0) {
+                val rounded = if (kotlin.math.abs(rate - kotlin.math.round(rate)) < 0.05) {
+                    kotlin.math.round(rate).toInt().toString()
+                } else {
+                    String.format(java.util.Locale.US, "%.1f", rate)
+                }
+                return "$rounded Hz"
+            }
+        }
+        return null
+    }
+
     // ------------------------------------------------------------------ hardware
 
     private fun hardware() = listOf(
@@ -154,8 +182,7 @@ class AdbExtendedEvidenceProvider(
             { out -> Regex("""\d+\s*x\s*\d+""").find(out)?.value?.replace("\\s".toRegex(), "") },
             "wm size published no resolution"),
         param("DIS-003", "DISPLAY", "Refresh rate", "dumpsys display",
-            { out -> out.lines().firstOrNull { it.contains("fps", ignoreCase = true) }
-                ?.substringAfterLast(':')?.trim()?.split("\\s+".toRegex())?.firstOrNull() },
+            { out -> parseDisplayRefreshRate(out) },
             "dumpsys display published no refresh-rate figure"),
         notMeasurableByShell("DIS-010", "DISPLAY", "Panel uniformity",
             "requires controlled display patterns and optical capture; no shell reading establishes uniformity"),

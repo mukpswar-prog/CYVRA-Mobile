@@ -894,3 +894,21 @@ pub async fn get_reports_folder_path() -> Result<String, String> {
     };
     Ok(target_dir.to_string_lossy().to_string())
 }
+
+/// Non-blocking manifest update check against `build-manifest.json`.
+/// Degrades gracefully when the workstation is offline.
+#[tauri::command]
+pub async fn check_for_updates() -> Result<crate::updater::UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(crate::updater::check_for_updates)
+        .await
+        .map_err(|e| format!("UPDATE_CHECK_JOIN_FAILED: {e}"))
+}
+
+/// Downloads the manifest-listed installer, strictly verifies its SHA-256 digest,
+/// and launches the Windows NSIS upgrade installer.
+#[tauri::command]
+pub async fn install_available_update() -> Result<crate::updater::UpdateInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(crate::updater::download_and_launch_update)
+        .await
+        .map_err(|e| format!("UPDATE_INSTALL_JOIN_FAILED: {e}"))?
+}

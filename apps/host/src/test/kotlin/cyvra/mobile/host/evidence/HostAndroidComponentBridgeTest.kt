@@ -129,8 +129,8 @@ class HostAndroidComponentBridgeTest {
     }
 
     @Test
-    fun detectInstalledPackageRecognizesUnifiedAndLegacyPackages() {
-        val runnerUnified = ProcessRunner { cmd, _ ->
+    fun detectInstalledPackageSeparatesHardwareAgentFromSanitizationAgent() {
+        val runnerHardware = ProcessRunner { cmd, _ ->
             val cmdStr = cmd.joinToString(" ")
             if (cmdStr.contains("co.in.cyvra.mobile")) {
                 DefaultProcessExecutionResult(0, "package:co.in.cyvra.mobile\n", "")
@@ -138,10 +138,10 @@ class HostAndroidComponentBridgeTest {
                 DefaultProcessExecutionResult(0, "", "")
             }
         }
-        val bridgeUnified = HostAndroidComponentBridge(AdbClient(File("/mock/adb"), runnerUnified), "s1")
-        assertEquals("co.in.cyvra.mobile", bridgeUnified.detectInstalledPackage())
+        val bridgeHardware = HostAndroidComponentBridge(AdbClient(File("/mock/adb"), runnerHardware), "s1")
+        assertEquals("co.in.cyvra.mobile", bridgeHardware.detectInstalledPackage())
 
-        val runnerLegacy = ProcessRunner { cmd, _ ->
+        val runnerSanitizationOnly = ProcessRunner { cmd, _ ->
             val cmdStr = cmd.joinToString(" ")
             if (cmdStr.contains("com.cyvra.sanitization")) {
                 DefaultProcessExecutionResult(0, "package:com.cyvra.sanitization\n", "")
@@ -149,8 +149,41 @@ class HostAndroidComponentBridgeTest {
                 DefaultProcessExecutionResult(0, "", "")
             }
         }
-        val bridgeLegacy = HostAndroidComponentBridge(AdbClient(File("/mock/adb"), runnerLegacy), "s2")
-        assertEquals("com.cyvra.sanitization", bridgeLegacy.detectInstalledPackage())
+        val bridgeSanitizationOnly = HostAndroidComponentBridge(AdbClient(File("/mock/adb"), runnerSanitizationOnly), "s2")
+        assertNull(
+            bridgeSanitizationOnly.detectInstalledPackage(),
+            "Hardware component bridge must not conflate com.cyvra.sanitization with co.in.cyvra.mobile",
+        )
+    }
+
+    @Test
+    fun triggersAndParsesInlineBroadcastResultDataForColorOsAndAndroid16() {
+        val samplePayload = createSamplePayload()
+        val serializedPayload = json.encodeToString(samplePayload)
+
+        val runner = ProcessRunner { cmd, _ ->
+            val cmdStr = cmd.joinToString(" ")
+            when {
+                cmdStr.contains("pm list packages co.in.cyvra.mobile") ->
+                    DefaultProcessExecutionResult(0, "package:co.in.cyvra.mobile\n", "")
+                cmdStr.contains("dumpsys package co.in.cyvra.mobile") ->
+                    DefaultProcessExecutionResult(0, "    versionName=2.2.0\n", "")
+                cmdStr.contains("am broadcast") ->
+                    DefaultProcessExecutionResult(
+                        0,
+                        "Broadcast completed: result=-1, data=\"$serializedPayload\"\n",
+                        "",
+                    )
+                else ->
+                    DefaultProcessExecutionResult(1, "", "Permission denied reading external storage")
+            }
+        }
+        val bridge = HostAndroidComponentBridge(AdbClient(File("/mock/adb"), runner), "oppo-android16")
+        val result = bridge.triggerEvidenceCollection(sampleSessionUuid, sampleLifecycleUuid)
+        assertTrue(result.isInstalled)
+        assertTrue(result.isExecutable)
+        assertNotNull(result.payload, "Should parse inline ordered-broadcast resultData even when cat fails")
+        assertEquals(78, result.payload?.batteryExtras?.capacityPercent)
     }
 
     @Test

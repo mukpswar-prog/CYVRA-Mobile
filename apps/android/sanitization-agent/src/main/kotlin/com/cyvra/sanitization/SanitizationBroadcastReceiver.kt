@@ -15,6 +15,8 @@ enum class DispatchResult {
     WIPED,
     HANDSHAKE_ACK,
     ASSESSED,
+    FAILED_NOT_DEVICE_OWNER,
+    FAILED_SECURITY_EXCEPTION,
     REJECTED_NOT_ARMED,
     REJECTED_TOKEN_MISMATCH,
     REJECTED_TOKEN_WEAK,
@@ -69,7 +71,7 @@ class SanitizationBroadcastReceiver(
             operationId = operationId,
             targetBuildFingerprint = targetBuildFingerprint,
             currentTimeMs = System.currentTimeMillis(),
-            realWipe = { SanitizationAdmin().triggerWipe(context) },
+            realWipeWithResult = { SanitizationAdmin().triggerWipeWithResult(context) },
             assessmentCollector = { AgentAssessmentCollector(context).collectAssessment(sessionUuid).toString() },
             writeOutput = { filename, content ->
                 try {
@@ -81,6 +83,11 @@ class SanitizationBroadcastReceiver(
                         file.writeText(content)
                     } catch (_: Throwable) {}
                 }
+            },
+            onResultCode = { code ->
+                try {
+                    setResultCode(code)
+                } catch (_: Throwable) {}
             },
             onResultData = { data ->
                 try {
@@ -103,14 +110,17 @@ class SanitizationBroadcastReceiver(
         targetBuildFingerprint: String? = null,
         currentTimeMs: Long = System.currentTimeMillis(),
         realWipe: (() -> Unit)? = null,
+        realWipeWithResult: (() -> WipeAttemptResult)? = null,
         assessmentCollector: (() -> String)? = null,
         writeOutput: ((String, String) -> Unit)? = null,
+        onResultCode: ((Int) -> Unit)? = null,
         onResultData: ((String) -> Unit)? = null,
     ): DispatchResult {
         when (action) {
             HANDSHAKE_ACTION -> {
-                val payload = """{"status":"READY","agentVersion":"2.1.1","agentPackage":"com.cyvra.sanitization","sessionUuid":"${sessionUuid ?: "UNBOUND"}","timestampMs":$currentTimeMs}"""
+                val payload = """{"status":"READY","agentVersion":"$AGENT_VERSION","agentPackage":"com.cyvra.sanitization","sessionUuid":"${escapeJson(sessionUuid ?: "UNBOUND")}","timestampMs":$currentTimeMs}"""
                 writeOutput?.invoke("cyvra-agent-handshake.json", payload)
+                onResultCode?.invoke(RESULT_CODE_OK)
                 onResultData?.invoke(payload)
                 Log.i(TAG, "HANDSHAKE acknowledged for session=${sessionUuid ?: "unbound"}")
                 return DispatchResult.HANDSHAKE_ACK
@@ -119,6 +129,7 @@ class SanitizationBroadcastReceiver(
             ASSESS_ACTION -> {
                 val payload = assessmentCollector?.invoke() ?: "{}"
                 writeOutput?.invoke("cyvra-agent-assessment.json", payload)
+                onResultCode?.invoke(RESULT_CODE_OK)
                 onResultData?.invoke(payload)
                 Log.i(TAG, "ASSESSMENT generated for session=${sessionUuid ?: "unbound"}")
                 return DispatchResult.ASSESSED
@@ -127,16 +138,22 @@ class SanitizationBroadcastReceiver(
             ARM_ACTION -> {
                 if (token.isNullOrBlank()) {
                     Log.w(TAG, "ARM rejected: wipeToken missing or blank")
+                    onResultCode?.invoke(RESULT_CODE_REJECTED)
+                    onResultData?.invoke("""{"status":"REJECTED_TOKEN_MISMATCH"}""")
                     return DispatchResult.REJECTED_TOKEN_MISMATCH
                 }
                 if (token.trim().length < MIN_TOKEN_LENGTH) {
                     Log.w(TAG, "ARM rejected: wipeToken below minimum cryptographic length")
+                    onResultCode?.invoke(RESULT_CODE_REJECTED)
+                    onResultData?.invoke("""{"status":"REJECTED_TOKEN_WEAK"}""")
                     return DispatchResult.REJECTED_TOKEN_WEAK
                 }
                 if (!targetBuildFingerprint.isNullOrBlank()) {
                     val actualFp = deviceBuildFingerprintProvider()?.trim().orEmpty()
                     if (actualFp.isNotEmpty() && actualFp != targetBuildFingerprint.trim()) {
                         Log.w(TAG, "ARM rejected: target hardware build fingerprint mismatch")
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_FINGERPRINT_MISMATCH"}""")
                         return DispatchResult.REJECTED_FINGERPRINT_MISMATCH
                     }
                 }
@@ -150,12 +167,16 @@ class SanitizationBroadcastReceiver(
                         armedAtMs = currentTimeMs,
                     )
                 }
+                onResultCode?.invoke(RESULT_CODE_OK)
+                onResultData?.invoke("""{"status":"ARMED","agentVersion":"$AGENT_VERSION","ttlMs":$TOKEN_TTL_MS}""")
                 Log.i(TAG, "Agent armed for session=${sessionUuid ?: "unspecified"}, op=${operationId ?: "unspecified"} (60s TTL)")
                 return DispatchResult.ARMED
             }
 
             DISARM_ACTION -> {
                 disarm()
+                onResultCode?.invoke(RESULT_CODE_OK)
+                onResultData?.invoke("""{"status":"DISARMED"}""")
                 Log.i(TAG, "Agent explicitly disarmed")
                 return DispatchResult.DISARMED
             }
@@ -165,6 +186,8 @@ class SanitizationBroadcastReceiver(
                     val current = activeSession
                     if (current == null) {
                         Log.w(TAG, "WIPE rejected: agent was not armed")
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_NOT_ARMED"}""")
                         return DispatchResult.REJECTED_NOT_ARMED
                     }
 
@@ -172,6 +195,8 @@ class SanitizationBroadcastReceiver(
                     if (currentTimeMs - current.armedAtMs > TOKEN_TTL_MS) {
                         Log.w(TAG, "WIPE rejected: token expired (>60s)")
                         disarm()
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_TOKEN_EXPIRED"}""")
                         return DispatchResult.REJECTED_TOKEN_EXPIRED
                     }
 
@@ -179,6 +204,8 @@ class SanitizationBroadcastReceiver(
                     if (token.isNullOrBlank() || token != current.token) {
                         Log.w(TAG, "WIPE rejected: token mismatch")
                         disarm()
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_TOKEN_MISMATCH"}""")
                         return DispatchResult.REJECTED_TOKEN_MISMATCH
                     }
 
@@ -186,6 +213,8 @@ class SanitizationBroadcastReceiver(
                     if (!current.sessionUuid.isNullOrBlank() && sessionUuid != current.sessionUuid) {
                         Log.w(TAG, "WIPE rejected: session UUID mismatch")
                         disarm()
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_SESSION_MISMATCH"}""")
                         return DispatchResult.REJECTED_SESSION_MISMATCH
                     }
 
@@ -193,6 +222,8 @@ class SanitizationBroadcastReceiver(
                     if (!current.operationId.isNullOrBlank() && operationId != current.operationId) {
                         Log.w(TAG, "WIPE rejected: operation ID mismatch")
                         disarm()
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_OPERATION_MISMATCH"}""")
                         return DispatchResult.REJECTED_OPERATION_MISMATCH
                     }
 
@@ -200,6 +231,8 @@ class SanitizationBroadcastReceiver(
                     if (!current.targetSerial.isNullOrBlank() && targetSerial != current.targetSerial) {
                         Log.w(TAG, "WIPE rejected: target device identity mismatch")
                         disarm()
+                        onResultCode?.invoke(RESULT_CODE_REJECTED)
+                        onResultData?.invoke("""{"status":"REJECTED_SERIAL_MISMATCH"}""")
                         return DispatchResult.REJECTED_SERIAL_MISMATCH
                     }
 
@@ -210,26 +243,55 @@ class SanitizationBroadcastReceiver(
                         if (!targetBuildFingerprint.isNullOrBlank() && targetBuildFingerprint != expectedFp) {
                             Log.w(TAG, "WIPE rejected: wipe broadcast fingerprint differs from armed target")
                             disarm()
+                            onResultCode?.invoke(RESULT_CODE_REJECTED)
+                            onResultData?.invoke("""{"status":"REJECTED_FINGERPRINT_MISMATCH"}""")
                             return DispatchResult.REJECTED_FINGERPRINT_MISMATCH
                         }
                         val actualFp = deviceBuildFingerprintProvider()?.trim().orEmpty()
                         if (actualFp.isNotEmpty() && actualFp != expectedFp.trim()) {
                             Log.w(TAG, "WIPE rejected: live device build fingerprint does not match target")
                             disarm()
+                            onResultCode?.invoke(RESULT_CODE_REJECTED)
+                            onResultData?.invoke("""{"status":"REJECTED_FINGERPRINT_MISMATCH"}""")
                             return DispatchResult.REJECTED_FINGERPRINT_MISMATCH
                         }
                     }
 
                     // Single-use: Consume authorization immediately to prevent replay or race conditions
                     disarm()
-                    Log.w(TAG, "WIPE authorized for session=${current.sessionUuid ?: "unspecified"}: triggering wipeData(0)")
+                    Log.w(TAG, "WIPE authorized for session=${current.sessionUuid ?: "unspecified"}: invoking wipe executor")
 
                     val injected = onWipe
                     if (injected != null) {
                         injected()
-                    } else {
-                        realWipe?.invoke()
+                        onResultCode?.invoke(RESULT_CODE_OK)
+                        onResultData?.invoke("""{"status":"WIPED_TRIGGERED"}""")
+                        return DispatchResult.WIPED
                     }
+
+                    if (realWipeWithResult != null) {
+                        val outcome = realWipeWithResult.invoke()
+                        if (outcome.triggered) {
+                            onResultCode?.invoke(RESULT_CODE_OK)
+                            onResultData?.invoke("""{"status":"WIPED_TRIGGERED","isDeviceOwner":${outcome.isDeviceOwner},"isAdminActive":${outcome.isAdminActive}}""")
+                            return DispatchResult.WIPED
+                        }
+                        val isPrivilegeError = outcome.status == "FAILED_NOT_DEVICE_OWNER"
+                        val errMsg = escapeJson(outcome.error ?: "DevicePolicyManager.wipeData(0) rejected")
+                        val payload = """{"status":"${escapeJson(outcome.status)}","isDeviceOwner":${outcome.isDeviceOwner},"isAdminActive":${outcome.isAdminActive},"error":"$errMsg"}"""
+                        writeOutput?.invoke("cyvra-agent-wipe-result.json", payload)
+                        onResultCode?.invoke(if (isPrivilegeError) RESULT_CODE_NOT_DEVICE_OWNER else RESULT_CODE_WIPE_EXCEPTION)
+                        onResultData?.invoke(payload)
+                        return if (isPrivilegeError) {
+                            DispatchResult.FAILED_NOT_DEVICE_OWNER
+                        } else {
+                            DispatchResult.FAILED_SECURITY_EXCEPTION
+                        }
+                    }
+
+                    realWipe?.invoke()
+                    onResultCode?.invoke(RESULT_CODE_OK)
+                    onResultData?.invoke("""{"status":"WIPED_TRIGGERED"}""")
                     return DispatchResult.WIPED
                 }
             }
@@ -239,6 +301,9 @@ class SanitizationBroadcastReceiver(
             }
         }
     }
+
+    private fun escapeJson(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
 
     private data class ArmedSession(
         val token: String,
@@ -250,11 +315,17 @@ class SanitizationBroadcastReceiver(
     )
 
     companion object {
+        const val AGENT_VERSION = "2.2.0"
         const val HANDSHAKE_ACTION = "com.cyvra.sanitization.HANDSHAKE"
         const val ASSESS_ACTION = "com.cyvra.sanitization.ASSESS"
         const val ARM_ACTION = "com.cyvra.sanitization.ARM"
         const val WIPE_ACTION = "com.cyvra.sanitization.WIPE"
         const val DISARM_ACTION = "com.cyvra.sanitization.DISARM"
+
+        const val RESULT_CODE_OK = -1
+        const val RESULT_CODE_REJECTED = 1
+        const val RESULT_CODE_NOT_DEVICE_OWNER = 2
+        const val RESULT_CODE_WIPE_EXCEPTION = 3
 
         const val EXTRA_WIPE_TOKEN = "wipeToken"
         const val EXTRA_SESSION_UUID = "sessionUuid"

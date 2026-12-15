@@ -138,14 +138,24 @@ class StandardCapabilityAssessmentEngine(
         val isFbe = extCrypto?.contains("file", ignoreCase = true) == true || apiLevel >= 28
         val isKeyStoreHw = apiLevel >= 28
 
+        val cryptoEraseAvailable = isDeviceOwnerActive && isFbe && isKeyStoreHw
+
         capabilities.add(
             DeviceCapabilityItem(
                 capabilityKey = "PURGE_CRYPTOGRAPHIC_ERASE",
                 displayName = "Cryptographic Erase (Hardware-Backed FBE)",
-                status = if (isFbe && isKeyStoreHw) CapabilityStatus.SUPPORTED else CapabilityStatus.PARTIAL,
-                requiredTier = RequiredAccessTier.L2_HOST_ADB,
-                isAvailable = isFbe && isKeyStoreHw,
-                reason = if (isFbe && isKeyStoreHw) null else "Target storage is not FBE encrypted or lacks hardware KeyStore",
+                status = when {
+                    cryptoEraseAvailable -> CapabilityStatus.SUPPORTED
+                    isFbe && isKeyStoreHw -> CapabilityStatus.REQUIRES_DEVICE_OWNER
+                    else -> CapabilityStatus.PARTIAL
+                },
+                requiredTier = RequiredAccessTier.L3_DEVICE_OWNER,
+                isAvailable = cryptoEraseAvailable,
+                reason = when {
+                    cryptoEraseAvailable -> null
+                    isFbe && isKeyStoreHw -> "FBE + hardware KeyStore verified, but silent cryptographic erasure requires active CYVRA Device Owner privilege (or Assisted Platform Factory Reset)."
+                    else -> "Target storage is not FBE encrypted or lacks hardware KeyStore"
+                },
             ),
         )
 
@@ -162,9 +172,9 @@ class StandardCapabilityAssessmentEngine(
 
         val recommendedPurge = when {
             !isAdbReady -> "NONE_AUTHORIZATION_REQUIRED"
-            isDeviceOwnerActive -> "DEVICE_OWNER_WIPE"
-            isFbe && isKeyStoreHw -> "PURGE_CRYPTOGRAPHIC_ERASE"
             isOemSupported && oemAdapter != null -> "OEM_PROPRIETARY_SECURE_ERASE"
+            cryptoEraseAvailable -> "PURGE_CRYPTOGRAPHIC_ERASE"
+            isDeviceOwnerActive -> "DEVICE_OWNER_WIPE"
             else -> "PLATFORM_FACTORY_RESET"
         }
 
