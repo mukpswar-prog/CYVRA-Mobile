@@ -7,6 +7,19 @@ import android.content.Intent
 import android.util.Log
 
 /**
+ * Structured outcome of attempting [DevicePolicyManager.wipeData] on-device.
+ * Ensures the broadcast receiver NEVER crashes silently or misreports a
+ * `SecurityException` as a successful wipe.
+ */
+data class WipeAttemptResult(
+    val triggered: Boolean,
+    val status: String,
+    val isDeviceOwner: Boolean,
+    val isAdminActive: Boolean,
+    val error: String? = null,
+)
+
+/**
  * Device-admin component for the wipe proof.
  *
  * PROOF OF CONCEPT. This class exists so that the operator can run
@@ -47,9 +60,80 @@ class SanitizationAdmin : DeviceAdminReceiver() {
      * the device is already committed the moment the call is made.
      */
     fun triggerWipe(context: Context) {
-        Log.w(TAG, "wipe requested - no confirmation, no undo")
-        val manager = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-        manager.wipeData(0)
+        val result = triggerWipeWithResult(context)
+        if (!result.triggered) {
+            throw SecurityException(result.error ?: "DevicePolicyManager.wipeData(0) refused (${result.status})")
+        }
+    }
+
+    /**
+     * Pre-checks Device Owner / Active Admin privilege before calling [DevicePolicyManager.wipeData],
+     * returning a structured [WipeAttemptResult] so the Host workstation receives exact truth
+     * instead of a silent `am broadcast` success on a `SecurityException`.
+     */
+    fun triggerWipeWithResult(context: Context): WipeAttemptResult {
+        val manager = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+            ?: return WipeAttemptResult(
+                triggered = false,
+                status = "FAILED_DPM_UNAVAILABLE",
+                isDeviceOwner = false,
+                isAdminActive = false,
+                error = "Android DevicePolicyManager service is unavailable on this device.",
+            )
+
+        val isDO = try {
+            manager.isDeviceOwnerApp(context.packageName)
+        } catch (_: Throwable) {
+            false
+        }
+        val isAdmin = try {
+            manager.isAdminActive(component(context))
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (!isDO && !isAdmin) {
+            Log.e(TAG, "WIPE REFUSED: agent is neither Device Owner nor Active Device Admin")
+            return WipeAttemptResult(
+                triggered = false,
+                status = "FAILED_NOT_DEVICE_OWNER",
+                isDeviceOwner = false,
+                isAdminActive = false,
+                error = "CYVRA Sanitization Agent is not enrolled as Device Owner or Active Device Admin. " +
+                    "Remove active user accounts, enable OEM USB security/permission monitoring toggle if required, " +
+                    "and enroll Device Owner (dpm set-device-owner) or use Assisted Platform Reset.",
+            )
+        }
+
+        return try {
+            Log.w(TAG, "wipe requested (isDeviceOwner=$isDO, isAdminActive=$isAdmin) - no confirmation, no undo")
+            manager.wipeData(0)
+            WipeAttemptResult(
+                triggered = true,
+                status = "WIPED_TRIGGERED",
+                isDeviceOwner = isDO,
+                isAdminActive = isAdmin,
+                error = null,
+            )
+        } catch (se: SecurityException) {
+            Log.e(TAG, "WIPE FAILED SecurityException: ${se.message}")
+            WipeAttemptResult(
+                triggered = false,
+                status = "FAILED_SECURITY_EXCEPTION",
+                isDeviceOwner = isDO,
+                isAdminActive = isAdmin,
+                error = "Android OS rejected DevicePolicyManager.wipeData(0): ${se.message ?: "SecurityException"}",
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "WIPE FAILED Throwable: ${t.message}")
+            WipeAttemptResult(
+                triggered = false,
+                status = "FAILED_EXCEPTION",
+                isDeviceOwner = isDO,
+                isAdminActive = isAdmin,
+                error = "DevicePolicyManager.wipeData(0) failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}",
+            )
+        }
     }
 
     companion object {

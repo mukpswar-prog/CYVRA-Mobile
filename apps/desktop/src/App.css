@@ -2650,3 +2650,111 @@ td.col-stage.hue-green .stage-seg {
   color: #7e22ce !important;
 }
 
+/* --- Version 2.2.0 Auto-Update Banner & Multi-OEM Sanitization Readiness --- */
+.status-pill.is-update-ready {
+  background: #fff7ed;
+  border-color: #fb923c;
+  color: #c2410c;
+}
+
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line);
+  background: #f8fafc;
+  font-size: 13px;
+}
+
+.update-banner.is-available {
+  background: #fff7ed;
+  border-bottom-color: #fdba74;
+}
+
+.update-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.update-banner-text strong {
+  color: #9a3412;
+  font-size: 12px;
+  letter-spacing: 0.05em;
+}
+
+.update-banner-meta {
+  color: var(--muted, #64748b);
+  font-size: 11px;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.oem-sanitize-panel {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafafa;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.oem-sanitize-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.oem-sanitize-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted, #64748b);
+}
+
+.oem-prereq-grid {
+  margin-top: 0;
+}
+
+.oem-guidance-box {
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.oem-guidance-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--graphite, #1f2937);
+}
+
+.oem-action-row {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.oem-notice {
+  margin: 0;
+}
+
+.text-ok {
+  color: #15803d;
+}
+
+.text-warn {
+  color: #b45309;
+}
+
+

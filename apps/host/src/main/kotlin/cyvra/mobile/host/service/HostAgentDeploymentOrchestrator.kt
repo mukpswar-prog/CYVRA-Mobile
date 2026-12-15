@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 @Serializable
 data class AgentNativeTelemetry(
     val schemaVersion: String = "cyvra.agent.assessment.v2",
-    val agentVersion: String = "2.1.2",
+    val agentVersion: String = "2.2.0",
     val deviceLifecycleId: String? = null,
     val sessionUuid: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
@@ -89,7 +89,7 @@ class HostAgentDeploymentOrchestrator(
 ) {
     companion object {
         const val AGENT_PACKAGE = "com.cyvra.sanitization"
-        const val TARGET_VERSION = "2.1.2"
+        const val TARGET_VERSION = "2.2.0"
         const val ASSESSMENT_DEVICE_PATH = "/data/local/tmp/cyvra-agent-assessment.json"
 
         /**
@@ -205,12 +205,12 @@ class HostAgentDeploymentOrchestrator(
             hwBridge.ensureInstalledOrDeploy()
         } catch (_: Exception) {}
 
-        // 3. Dispatch Handshake broadcast
+        // 3. Dispatch Handshake broadcast (--include-stopped-packages wakes ColorOS/HyperOS/Android 15-16)
         var handshakeAck = false
         if (isInstalled) {
             val nonce = UUID.randomUUID().toString().take(8)
-            val handshakeCmd = "am broadcast -a $AGENT_PACKAGE.HANDSHAKE " +
-                    "-n $AGENT_PACKAGE/.SanitizationBroadcastReceiver " +
+            val handshakeCmd = "am broadcast -n $AGENT_PACKAGE/.SanitizationBroadcastReceiver " +
+                    "--include-stopped-packages -f 0x01000020 -a $AGENT_PACKAGE.HANDSHAKE " +
                     "--es sessionUuid \"$sessionUuid\" --es targetSerial \"$serial\" --es nonce \"$nonce\""
             val handshakeRes = adbClient.runShell(serial, handshakeCmd)
             handshakeAck = handshakeRes.isSuccess && (handshakeRes.stdout.contains("result=-1") || handshakeRes.stdout.contains("result=0"))
@@ -219,21 +219,27 @@ class HostAgentDeploymentOrchestrator(
         // 4. Dispatch Assess broadcast
         var assessmentTelemetry: AgentNativeTelemetry? = null
         if (isInstalled) {
-            val assessCmd = "am broadcast -a $AGENT_PACKAGE.ASSESS " +
-                    "-n $AGENT_PACKAGE/.SanitizationBroadcastReceiver " +
+            val assessCmd = "am broadcast -n $AGENT_PACKAGE/.SanitizationBroadcastReceiver " +
+                    "--include-stopped-packages -f 0x01000020 -a $AGENT_PACKAGE.ASSESS " +
                     "--es sessionUuid \"$sessionUuid\" --es targetSerial \"$serial\""
             val assessRes = adbClient.runShell(serial, assessCmd)
             if (assessRes.isSuccess) {
-                // Read assessment JSON from device with polling retry
-                var readRes = adbClient.runShell(serial, "cat $ASSESSMENT_DEVICE_PATH")
-                var attempts = 0
-                while ((!readRes.isSuccess || readRes.stdout.isBlank() || !readRes.stdout.trim().startsWith("{")) && attempts < 15) {
-                    try { Thread.sleep(200) } catch (_: InterruptedException) { break }
-                    readRes = adbClient.runShell(serial, "cat $ASSESSMENT_DEVICE_PATH")
-                    attempts++
-                }
-                if (readRes.isSuccess && readRes.stdout.isNotBlank() && readRes.stdout.trim().startsWith("{")) {
-                    assessmentTelemetry = parseAssessmentJson(readRes.stdout.trim(), lifecycleId, sessionUuid)
+                val inlineJson = cyvra.mobile.host.evidence.HostAndroidComponentBridge
+                    .extractBroadcastResultData(assessRes.stdout)
+                if (!inlineJson.isNullOrBlank() && inlineJson.trimStart().startsWith("{")) {
+                    assessmentTelemetry = parseAssessmentJson(inlineJson.trim(), lifecycleId, sessionUuid)
+                } else {
+                    // Read assessment JSON from device with polling retry
+                    var readRes = adbClient.runShell(serial, "cat $ASSESSMENT_DEVICE_PATH")
+                    var attempts = 0
+                    while ((!readRes.isSuccess || readRes.stdout.isBlank() || !readRes.stdout.trim().startsWith("{")) && attempts < 15) {
+                        try { Thread.sleep(200) } catch (_: InterruptedException) { break }
+                        readRes = adbClient.runShell(serial, "cat $ASSESSMENT_DEVICE_PATH")
+                        attempts++
+                    }
+                    if (readRes.isSuccess && readRes.stdout.isNotBlank() && readRes.stdout.trim().startsWith("{")) {
+                        assessmentTelemetry = parseAssessmentJson(readRes.stdout.trim(), lifecycleId, sessionUuid)
+                    }
                 }
             }
         }

@@ -226,6 +226,10 @@ class HostProtocolDispatcher(
             HostCommand.SANITIZE_CONFIRM -> sanitizeConfirmResponse(request)
             HostCommand.SANITIZE_EXECUTE -> sanitizeExecuteResponse(request)
             HostCommand.SANITIZE_VERIFY -> sanitizeVerifyResponse(request)
+            HostCommand.SANITIZE_CHECK_PREREQUISITES -> sanitizeCheckPrerequisitesResponse(request)
+            HostCommand.SANITIZE_PROVISION_DEVICE_OWNER -> sanitizeProvisionDeviceOwnerResponse(request)
+            HostCommand.SANITIZE_OPEN_DEVICE_SETTINGS -> sanitizeOpenDeviceSettingsResponse(request)
+            HostCommand.SANITIZE_ASSISTED_RESET -> sanitizeAssistedResetResponse(request)
             HostCommand.GET_FINAL_REPORT -> finalReportResponse(request)
             HostCommand.FINALISE_REPORT -> finaliseReportResponse(request)
             HostCommand.GET_CHECKLIST -> getChecklistResponse(request)
@@ -517,7 +521,7 @@ class HostProtocolDispatcher(
                 val hasSanitizePkg = activePkg == HostAndroidComponentBridge.SANITIZATION_PACKAGE_NAME
                 val isOwner = if (hasSanitizePkg || hasScanPkg) {
                     val policyDump = client.runShell(descriptor.serial, "dumpsys device_policy")
-                    policyDump.isSuccess && policyDump.stdout.contains("Device Owner")
+                    policyDump.isSuccess && cyvra.mobile.host.sanitization.HostDestructiveWipeProvider.parseDeviceOwnerPresent(policyDump.stdout)
                 } else false
 
                 put("agentInstalled", installed)
@@ -630,7 +634,7 @@ class HostProtocolDispatcher(
             )
 
         val adbClient = adbClientFor(adbBinary)
-        val discoveredDevices = adbClient.listDevices()
+        val discoveredDevices = runCatching { adbClient.listDevices() }.getOrElse { emptyList() }
         val targetDevice = discoveredDevices.find { it.serial == serial }
         if (targetDevice != null && targetDevice.state != "device") {
             val statusMsg = if (targetDevice.state == "unauthorized") {
@@ -1627,6 +1631,155 @@ class HostProtocolDispatcher(
                 put("decision", "D-1 OUTCOME B: destructive trigger remains hardware-gated")
             },
         )
+    }
+
+    private fun sanitizeCheckPrerequisitesResponse(request: HostRequest): HostResponse {
+        val adbBinary = adbLocator.locate()
+            ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
+        val targetSerial = request.stringPayload(KEY_SERIAL)
+            ?: activeSerial
+            ?: return errorResponse(request, "SERIAL_REQUIRED", "SANITIZE_CHECK_PREREQUISITES requires payload.serial")
+
+        return try {
+            val client = adbClientFor(adbBinary)
+            val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
+            val prereq = wipe.inspectPrerequisites()
+            okResponse(
+                request,
+                buildJsonObject {
+                    put(KEY_SERIAL, prereq.serial)
+                    put("manufacturer", prereq.manufacturer)
+                    put("model", prereq.model)
+                    put("androidVersion", prereq.androidVersion)
+                    put("apiLevel", prereq.apiLevel)
+                    put("oemSkin", prereq.oemSkin)
+                    put("agentInstalled", prereq.agentInstalled)
+                    prereq.agentVersion?.let { put("agentVersion", it) }
+                    put("deviceOwnerActive", prereq.deviceOwnerActive)
+                    put("deviceAdminActive", prereq.deviceAdminActive)
+                    put("accountCount", prereq.accountCount)
+                    put("accountProviders", stringArray(prereq.accountProviders))
+                    put("secondaryUserCount", prereq.secondaryUserCount)
+                    put("canAutoProvisionDeviceOwner", prereq.canAutoProvisionDeviceOwner)
+                    put("silentWipeReady", prereq.silentWipeReady)
+                    put("assistedResetAvailable", prereq.assistedResetAvailable)
+                    put("blockers", stringArray(prereq.blockers))
+                    put("oemGuidance", stringArray(prereq.oemGuidance))
+                },
+            )
+        } catch (error: Exception) {
+            errorResponse(
+                request = request,
+                code = "SANITIZE_PREREQUISITES_FAILED",
+                message = error.message ?: "Failed to inspect device sanitization prerequisites",
+            )
+        }
+    }
+
+    private fun sanitizeProvisionDeviceOwnerResponse(request: HostRequest): HostResponse {
+        val adbBinary = adbLocator.locate()
+            ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
+        val targetSerial = request.stringPayload(KEY_SERIAL)
+            ?: activeSerial
+            ?: return errorResponse(request, "SERIAL_REQUIRED", "SANITIZE_PROVISION_DEVICE_OWNER requires payload.serial")
+
+        return try {
+            val client = adbClientFor(adbBinary)
+            val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
+            val (ok, message) = wipe.provisionDeviceOwner()
+            val prereq = wipe.inspectPrerequisites()
+            okResponse(
+                request,
+                buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("provisioned", ok)
+                    put("message", message)
+                    put("deviceOwnerActive", prereq.deviceOwnerActive)
+                    put("silentWipeReady", prereq.silentWipeReady)
+                    put("accountCount", prereq.accountCount)
+                    put("secondaryUserCount", prereq.secondaryUserCount)
+                    put("oemGuidance", stringArray(prereq.oemGuidance))
+                },
+            )
+        } catch (error: Exception) {
+            errorResponse(
+                request = request,
+                code = "SANITIZE_PROVISION_FAILED",
+                message = error.message ?: "Device Owner provisioning failed",
+            )
+        }
+    }
+
+    private fun sanitizeOpenDeviceSettingsResponse(request: HostRequest): HostResponse {
+        val adbBinary = adbLocator.locate()
+            ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
+        val targetSerial = request.stringPayload(KEY_SERIAL)
+            ?: activeSerial
+            ?: return errorResponse(request, "SERIAL_REQUIRED", "SANITIZE_OPEN_DEVICE_SETTINGS requires payload.serial")
+        val target = request.stringPayload("target") ?: "ACCOUNTS"
+
+        return try {
+            val client = adbClientFor(adbBinary)
+            val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
+            val (opened, message) = wipe.openDeviceSettings(target)
+            okResponse(
+                request,
+                buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("target", target.uppercase())
+                    put("opened", opened)
+                    put("message", message)
+                },
+            )
+        } catch (error: Exception) {
+            errorResponse(
+                request = request,
+                code = "OPEN_SETTINGS_FAILED",
+                message = error.message ?: "Could not open settings screen on device",
+            )
+        }
+    }
+
+    private fun sanitizeAssistedResetResponse(request: HostRequest): HostResponse {
+        val offlineLicense = licenseResult
+        if (offlineLicense.isLicensed && !offlineLicense.offline.sanitizeExecute) {
+            return errorResponse(
+                request = request,
+                code = "SANITIZE_LOCKED_OFFLINE",
+                message = "Refused: assisted sanitization is not allowed while this workstation is running on a cached entitlement.",
+            )
+        }
+        val adbBinary = adbLocator.locate()
+            ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
+        val targetSerial = request.stringPayload(KEY_SERIAL)
+            ?: activeSerial
+            ?: return errorResponse(request, "SERIAL_REQUIRED", "SANITIZE_ASSISTED_RESET requires payload.serial")
+        val mode = request.stringPayload("mode") ?: "SETTINGS_UI"
+
+        return try {
+            val client = adbClientFor(adbBinary)
+            val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
+            val outcome = wipe.triggerAssistedReset(mode)
+            okResponse(
+                request,
+                buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("initiated", outcome.initiated)
+                    put("mode", outcome.mode)
+                    put("status", outcome.status)
+                    put("message", outcome.message)
+                    put("nextSteps", stringArray(outcome.nextSteps))
+                    put("sanitizationSuccessClaimed", false)
+                    put("verificationRequired", true)
+                },
+            )
+        } catch (error: Exception) {
+            errorResponse(
+                request = request,
+                code = "ASSISTED_RESET_FAILED",
+                message = error.message ?: "Could not initiate assisted platform reset",
+            )
+        }
     }
 
     /** SANITIZE_VERIFY reports the post-reset verification actually performed. */

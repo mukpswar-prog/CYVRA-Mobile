@@ -44,7 +44,7 @@ data class PreSanitizationRecord(
     val capabilityAssessment: DeviceCapabilityAssessment,
     val authorization: AuthorizationRequirement,
     val operatorId: String,
-    val applicationVersion: String = "0.0.0-g5",
+    val applicationVersion: String = "2.2.0",
     val expectedReboot: Boolean = true,
 )
 

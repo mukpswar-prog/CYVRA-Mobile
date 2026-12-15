@@ -15,8 +15,8 @@ android {
         // APK install floor (Android 8.0+). Not the Windows-host device-service floor.
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.1.2"
+        versionCode = 4
+        versionName = "2.2.0"
     }
 
     val signingMode = (project.findProperty("cyvra.signing.mode") as? String)?.trim()?.lowercase()

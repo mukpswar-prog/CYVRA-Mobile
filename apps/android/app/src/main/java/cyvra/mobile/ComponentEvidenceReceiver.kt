@@ -39,8 +39,27 @@ class ComponentEvidenceReceiver : BroadcastReceiver() {
         val serialized = json.encodeToString(payload)
 
         // Write to accessible external files dir so ADB pull/cat can retrieve it
-        val targetFile = File(context.getExternalFilesDir(null), EVIDENCE_FILENAME)
-        targetFile.writeText(serialized)
+        try {
+            val externalDir = context.getExternalFilesDir(null)
+            if (externalDir != null) {
+                if (!externalDir.exists()) externalDir.mkdirs()
+                val targetFile = File(externalDir, EVIDENCE_FILENAME)
+                targetFile.writeText(serialized)
+            }
+        } catch (_: Throwable) {
+            // Best effort; fallback below delivers inline via ordered broadcast resultData
+        }
+
+        // Also expose via ordered broadcast resultData when safely under Binder transaction limit
+        // so Android 14-16 / ColorOS scoped-storage rules cannot block host retrieval.
+        try {
+            setResultCode(android.app.Activity.RESULT_OK)
+            if (serialized.length <= MAX_INLINE_RESULT_CHARS) {
+                setResultData(serialized)
+            }
+        } catch (_: Throwable) {
+            // Non-ordered broadcast; file path above remains authoritative
+        }
     }
 
     private fun collectComponentPayload(
@@ -143,7 +162,7 @@ class ComponentEvidenceReceiver : BroadcastReceiver() {
         }
 
         return AndroidComponentEvidencePayload(
-            componentVersion = "2.1.2",
+            componentVersion = "2.2.0",
             collectedAt = collectedAt,
             source = "ANDROID_COMPONENT",
             deviceLifecycleId = deviceLifecycleId,
@@ -160,5 +179,6 @@ class ComponentEvidenceReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_COLLECT_EVIDENCE = "co.in.cyvra.mobile.COLLECT_EVIDENCE"
         const val EVIDENCE_FILENAME = "cyvra-component-evidence.json"
+        private const val MAX_INLINE_RESULT_CHARS = 180_000
     }
 }

@@ -360,9 +360,44 @@ class SanitizationBroadcastReceiverTest {
         assertEquals(DispatchResult.HANDSHAKE_ACK, result)
         assertEquals("cyvra-agent-handshake.json", writtenFile)
         assertTrue(writtenData.orEmpty().contains("\"status\":\"READY\""))
-        assertTrue(writtenData.orEmpty().contains("\"agentVersion\":\"2.1.1\""))
+        assertTrue(writtenData.orEmpty().contains("\"agentVersion\":\"2.2.0\""))
         assertTrue(writtenData.orEmpty().contains("\"sessionUuid\":\"test-session-1234\""))
         assertEquals(writtenData, resultData)
+    }
+
+    @Test
+    fun wipeReportsExplicitPrivilegeFailureInsteadOfCrashingSilently() {
+        val receiver = SanitizationBroadcastReceiver()
+        var resultCode: Int? = null
+        var resultData: String? = null
+
+        receiver.dispatch(
+            action = SanitizationBroadcastReceiver.ARM_ACTION,
+            token = validTokenA,
+            currentTimeMs = 10_000L,
+        )
+
+        val result = receiver.dispatch(
+            action = SanitizationBroadcastReceiver.WIPE_ACTION,
+            token = validTokenA,
+            currentTimeMs = 12_000L,
+            realWipeWithResult = {
+                WipeAttemptResult(
+                    triggered = false,
+                    status = "FAILED_NOT_DEVICE_OWNER",
+                    isDeviceOwner = false,
+                    isAdminActive = false,
+                    error = "Not active Device Owner on OPPO ColorOS 16",
+                )
+            },
+            onResultCode = { resultCode = it },
+            onResultData = { resultData = it },
+        )
+
+        assertEquals(DispatchResult.FAILED_NOT_DEVICE_OWNER, result)
+        assertEquals(SanitizationBroadcastReceiver.RESULT_CODE_NOT_DEVICE_OWNER, resultCode)
+        assertTrue(resultData.orEmpty().contains("\"status\":\"FAILED_NOT_DEVICE_OWNER\""))
+        assertTrue(resultData.orEmpty().contains("Not active Device Owner"))
     }
 
     @Test

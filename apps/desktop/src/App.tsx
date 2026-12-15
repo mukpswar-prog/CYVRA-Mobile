@@ -233,6 +233,57 @@ const EMPTY_DEVICE_ENVELOPES: DeviceSessionEnvelopes = {
   finalised: null,
 };
 
+type UpdateCheckResult = {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  status: string;
+  message: string;
+  downloadUrl: string | null;
+  sha256: string | null;
+  sizeBytes: number | null;
+  releasedAt: string | null;
+  notes: string | null;
+  manifestSource: string | null;
+};
+
+type UpdateInstallResult = {
+  launched: boolean;
+  version: string;
+  sha256Verified: boolean;
+  installerPath: string;
+  message: string;
+};
+
+type SanitizePrereqState = {
+  serial: string;
+  manufacturer: string;
+  model: string;
+  androidVersion: string;
+  apiLevel: number;
+  oemSkin: string;
+  agentInstalled: boolean;
+  agentVersion: string | null;
+  deviceOwnerActive: boolean;
+  deviceAdminActive: boolean;
+  accountCount: number;
+  accountProviders: string[];
+  secondaryUserCount: number;
+  canAutoProvisionDeviceOwner: boolean;
+  silentWipeReady: boolean;
+  assistedResetAvailable: boolean;
+  blockers: string[];
+  oemGuidance: string[];
+};
+
+type AssistedResetResult = {
+  initiated: boolean;
+  mode: string;
+  status: string;
+  message: string;
+  nextSteps: string[];
+};
+
 type StepKey = "connect" | "scan" | "inventory" | "sanitize" | "checklist" | "export";
 
 /**
@@ -1021,6 +1072,69 @@ function App() {
   const [activationMessage, setActivationMessage] = useState<string | null>(null);
   const [reportsDirectory, setReportsDirectory] = useState<string>("");
   const [openFolderError, setOpenFolderError] = useState<string | null>(null);
+
+  /** Built-in Manifest Auto-Updater state (SHA-256 verified, non-blocking). */
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
+  /** Multi-OEM Sanitization readiness & Universal Assisted Reset state. */
+  const [sanitizePrereq, setSanitizePrereq] = useState<SanitizePrereqState | null>(null);
+  const [prereqBusy, setPrereqBusy] = useState<string | null>(null);
+  const [prereqNotice, setPrereqNotice] = useState<string | null>(null);
+  const [assistedResetResult, setAssistedResetResult] = useState<AssistedResetResult | null>(null);
+
+  const handleCheckForUpdates = useCallback(async (manual = false) => {
+    setUpdateChecking(true);
+    if (manual) {
+      setUpdateNotice(null);
+      setUpdateBannerDismissed(false);
+    }
+    try {
+      const raw = await invoke<UpdateCheckResult>("check_for_updates");
+      if (raw && typeof raw === "object" && typeof raw.status === "string") {
+        setUpdateInfo(raw);
+        if (manual) {
+          setUpdateNotice(raw.message);
+        }
+      } else if (manual) {
+        setUpdateNotice("Update check is unavailable in this environment.");
+      }
+    } catch (error) {
+      if (manual) {
+        setUpdateNotice(`Could not check for updates: ${String(error)}`);
+      }
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void handleCheckForUpdates(false);
+  }, [handleCheckForUpdates]);
+
+  const hasActiveWork =
+    busy !== null || Object.values(busyBySerial).some((cmd) => Boolean(cmd));
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (hasActiveWork || updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateNotice("Downloading update package and verifying SHA-256 checksum...");
+    try {
+      const result = await invoke<UpdateInstallResult>("install_available_update");
+      if (result && typeof result === "object" && typeof result.message === "string") {
+        setUpdateNotice(result.message);
+      } else {
+        setUpdateNotice("Update installer launched.");
+      }
+    } catch (error) {
+      setUpdateNotice(`Update failed: ${String(error)}`);
+    } finally {
+      setUpdateInstalling(false);
+    }
+  }, [hasActiveWork, updateInstalling]);
 
   /**
    * Which stage of the wizard is on screen. Navigation only: it gates nothing.
@@ -1857,6 +1971,123 @@ function App() {
       });
     }
     void loadLicense();
+  };
+
+  const checkSanitizePrerequisites = async (targetSerial?: string) => {
+    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
+    if (!target) {
+      setPrereqNotice("Connect and select a device before checking sanitization readiness.");
+      return;
+    }
+    setPrereqBusy("CHECK");
+    setPrereqNotice(null);
+    try {
+      const envelope = await send("SANITIZE_CHECK_PREREQUISITES", { serial: target });
+      const p = payloadOf(envelope);
+      if (envelope?.status === "OK" && p) {
+        setSanitizePrereq({
+          serial: readString(p, "serial") ?? target,
+          manufacturer: readString(p, "manufacturer") ?? "Unknown",
+          model: readString(p, "model") ?? "Unknown",
+          androidVersion: readString(p, "androidVersion") ?? "Unknown",
+          apiLevel: readCount(p, "apiLevel") ?? 0,
+          oemSkin: readString(p, "oemSkin") ?? "Android",
+          agentInstalled: readBoolean(p, "agentInstalled") ?? false,
+          agentVersion: readString(p, "agentVersion"),
+          deviceOwnerActive: readBoolean(p, "deviceOwnerActive") ?? false,
+          deviceAdminActive: readBoolean(p, "deviceAdminActive") ?? false,
+          accountCount: readCount(p, "accountCount") ?? 0,
+          accountProviders: readList(p, "accountProviders"),
+          secondaryUserCount: readCount(p, "secondaryUserCount") ?? 0,
+          canAutoProvisionDeviceOwner: readBoolean(p, "canAutoProvisionDeviceOwner") ?? false,
+          silentWipeReady: readBoolean(p, "silentWipeReady") ?? false,
+          assistedResetAvailable: readBoolean(p, "assistedResetAvailable") ?? true,
+          blockers: readList(p, "blockers"),
+          oemGuidance: readList(p, "oemGuidance"),
+        });
+      } else {
+        setPrereqNotice(envelopeReason(envelope, "Could not inspect device sanitization readiness."));
+      }
+    } finally {
+      setPrereqBusy(null);
+    }
+  };
+
+  const handleOpenDeviceSettings = async (
+    targetScreen: "ACCOUNTS" | "USERS" | "DEVELOPER" | "FACTORY_RESET",
+    targetSerial?: string,
+  ) => {
+    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
+    if (!target) return;
+    setPrereqBusy(`SETTINGS_${targetScreen}`);
+    setPrereqNotice(null);
+    try {
+      const envelope = await send("SANITIZE_OPEN_DEVICE_SETTINGS", {
+        serial: target,
+        target: targetScreen,
+      });
+      const p = payloadOf(envelope);
+      if (envelope?.status === "OK" && p) {
+        setPrereqNotice(readString(p, "message") ?? `Opened ${targetScreen} on device.`);
+      } else {
+        setPrereqNotice(envelopeReason(envelope, `Could not open ${targetScreen} on device.`));
+      }
+    } finally {
+      setPrereqBusy(null);
+    }
+  };
+
+  const handleProvisionDeviceOwner = async (targetSerial?: string) => {
+    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
+    if (!target) return;
+    setPrereqBusy("PROVISION_DO");
+    setPrereqNotice(null);
+    try {
+      const envelope = await send("SANITIZE_PROVISION_DEVICE_OWNER", { serial: target });
+      const p = payloadOf(envelope);
+      if (envelope?.status === "OK" && p) {
+        setPrereqNotice(readString(p, "message") ?? "Device Owner provisioning attempted.");
+        await checkSanitizePrerequisites(target);
+      } else {
+        setPrereqNotice(envelopeReason(envelope, "Device Owner provisioning failed."));
+      }
+    } finally {
+      setPrereqBusy(null);
+    }
+  };
+
+  const handleAssistedReset = async (
+    mode: "SETTINGS_UI" | "RECOVERY_REBOOT",
+    targetSerial?: string,
+  ) => {
+    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
+    if (!target) return;
+    setPrereqBusy(`ASSISTED_${mode}`);
+    setPrereqNotice(null);
+    try {
+      const envelope = await send("SANITIZE_ASSISTED_RESET", { serial: target, mode });
+      const p = payloadOf(envelope);
+      if (envelope?.status === "OK" && p) {
+        const res: AssistedResetResult = {
+          initiated: readBoolean(p, "initiated") ?? false,
+          mode: readString(p, "mode") ?? mode,
+          status: readString(p, "status") ?? "ASSISTED_RESET_INITIATED",
+          message: readString(p, "message") ?? "Assisted reset initiated on device.",
+          nextSteps: readList(p, "nextSteps"),
+        };
+        setAssistedResetResult(res);
+        setPrereqNotice(res.message);
+        patchStage(target, "sanitize", {
+          tone: res.initiated ? "in-progress" : "blocked",
+          note: res.message,
+          at: clockNow(),
+        });
+      } else {
+        setPrereqNotice(envelopeReason(envelope, "Could not launch assisted platform reset."));
+      }
+    } finally {
+      setPrereqBusy(null);
+    }
   };
 
   const runExport = async (targetSerial?: string) => {
@@ -3005,7 +3236,7 @@ function App() {
                         </div>
                         <div>
                           <dt>Agent Installation</dt>
-                          <dd>{slot.device?.agentInstalled ? `Installed (v${slot.device.agentVersion ?? "2.1.1"})` : "Not installed / Standby"}</dd>
+                          <dd>{slot.device?.agentInstalled ? `Installed (v${slot.device.agentVersion ?? "2.2.0"})` : "Not installed / Standby"}</dd>
                         </div>
                         <div>
                           <dt>Agent Health</dt>
@@ -3219,6 +3450,26 @@ function App() {
 
           <button
             type="button"
+            className={`status-pill is-interactive ${updateInfo?.updateAvailable ? "is-update-ready" : "is-idle"}`}
+            disabled={updateChecking}
+            aria-label="Check for CYVRA Mobile software updates"
+            title={
+              updateInfo?.updateAvailable
+                ? `Update v${updateInfo.latestVersion} available (SHA-256 verified)`
+                : `Current build v${appVersion ?? "2.2.0"} — click to check for updates`
+            }
+            onClick={() => void handleCheckForUpdates(true)}
+          >
+            <span className="status-dot" aria-hidden="true" />
+            {updateChecking
+              ? "CHECKING..."
+              : updateInfo?.updateAvailable && updateInfo.latestVersion
+                ? `UPDATE v${updateInfo.latestVersion}`
+                : `v${appVersion ?? "2.2.0"} · UPDATES`}
+          </button>
+
+          <button
+            type="button"
             className="status-pill is-interactive is-signout"
             aria-label="Sign out or switch workstation licence"
             title="Sign out of this workstation and switch licence key"
@@ -3228,6 +3479,56 @@ function App() {
           </button>
         </div>
       </header>
+
+      {!updateBannerDismissed && (updateInfo?.updateAvailable || updateNotice) && (
+        <div
+          className={`update-banner ${updateInfo?.updateAvailable ? "is-available" : "is-info"}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="update-banner-text">
+            <strong>
+              {updateInfo?.updateAvailable && updateInfo.latestVersion
+                ? `UPDATE AVAILABLE: CYVRA MOBILE v${updateInfo.latestVersion}`
+                : "SOFTWARE UPDATE STATUS"}
+            </strong>
+            <span>{updateNotice ?? updateInfo?.message}</span>
+            {updateInfo?.updateAvailable && updateInfo.sha256 && (
+              <small className="update-banner-meta">
+                SHA-256 Verified Manifest · {updateInfo.sha256.slice(0, 16)}…
+                {hasActiveWork ? " · Finish active scan/sanitization before installing." : ""}
+              </small>
+            )}
+          </div>
+          <div className="update-banner-actions">
+            {updateInfo?.updateAvailable && (
+              <button
+                type="button"
+                className="btn btn-primary btn-compact"
+                disabled={hasActiveWork || updateInstalling}
+                title={
+                  hasActiveWork
+                    ? "Cannot install update while a scan or sanitization operation is active."
+                    : "Download, verify SHA-256, and launch the CYVRA Mobile upgrade installer"
+                }
+                onClick={() => void handleInstallUpdate()}
+              >
+                {updateInstalling ? "Verifying & Downloading..." : "Download & Install Update"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary btn-compact"
+              onClick={() => {
+                setUpdateBannerDismissed(true);
+                setUpdateNotice(null);
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {showActivationModal && (
         <div
@@ -4089,6 +4390,148 @@ function App() {
             {/* ---- Step 4 ------------------------------------------------ */}
             {activeStep === "sanitize" && (
               <>
+                <div className="oem-sanitize-panel">
+                  <div className="oem-sanitize-head">
+                    <div>
+                      <strong>Multi-OEM Sanitization Readiness &amp; Universal Reset (Android 8–16)</strong>
+                      <p className="oem-sanitize-sub">
+                        Supports Samsung One UI, OPPO/OnePlus/Realme ColorOS, Xiaomi HyperOS/MIUI, Vivo FuntouchOS, Pixel &amp; Motorola.
+                        Silent wipe requires Device Owner (0 accounts + OEM toggle); Assisted Reset works immediately on every brand.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact"
+                      disabled={!serial.trim() || prereqBusy !== null || busy !== null}
+                      onClick={() => void checkSanitizePrerequisites()}
+                    >
+                      {prereqBusy === "CHECK" ? "Checking..." : "Check Device Readiness"}
+                    </button>
+                  </div>
+
+                  {sanitizePrereq && (
+                    <div className="kv-grid oem-prereq-grid">
+                      <div className="kv">
+                        <span className="card-label">Device &amp; OEM OS</span>
+                        <strong>
+                          {sanitizePrereq.manufacturer} {sanitizePrereq.model} · Android {sanitizePrereq.androidVersion} (API {sanitizePrereq.apiLevel}) · {sanitizePrereq.oemSkin}
+                        </strong>
+                      </div>
+                      <div className="kv">
+                        <span className="card-label">Device Owner (Silent Wipe)</span>
+                        <strong className={sanitizePrereq.deviceOwnerActive ? "text-ok" : "text-warn"}>
+                          {sanitizePrereq.deviceOwnerActive
+                            ? "ACTIVE — Silent Wipe Ready"
+                            : "NOT ENROLLED (Standard User)"}
+                        </strong>
+                      </div>
+                      <div className="kv">
+                        <span className="card-label">Active Accounts</span>
+                        <strong className={sanitizePrereq.accountCount === 0 ? "text-ok" : "text-warn"}>
+                          {sanitizePrereq.accountCount === 0
+                            ? "0 Accounts (Clean)"
+                            : `${sanitizePrereq.accountCount} Account(s): ${sanitizePrereq.accountProviders.join(", ")}`}
+                        </strong>
+                      </div>
+                      <div className="kv">
+                        <span className="card-label">Secondary / Cloned Profiles</span>
+                        <strong className={sanitizePrereq.secondaryUserCount === 0 ? "text-ok" : "text-warn"}>
+                          {sanitizePrereq.secondaryUserCount === 0
+                            ? "0 Secondary Users"
+                            : `${sanitizePrereq.secondaryUserCount} Profile(s) Detected`}
+                        </strong>
+                      </div>
+                    </div>
+                  )}
+
+                  {sanitizePrereq && sanitizePrereq.oemGuidance.length > 0 && (
+                    <div className="oem-guidance-box">
+                      <span className="card-label">Recommended OEM Steps</span>
+                      <ul className="oem-guidance-list">
+                        {sanitizePrereq.oemGuidance.map((stepText, idx) => (
+                          <li key={idx}>{stepText}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className="action-row oem-action-row">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact"
+                      disabled={!serial.trim() || prereqBusy !== null || busy !== null}
+                      title="Open Android Accounts screen directly on the connected phone to sign out accounts"
+                      onClick={() => void handleOpenDeviceSettings("ACCOUNTS")}
+                    >
+                      {prereqBusy === "SETTINGS_ACCOUNTS" ? "Opening..." : "Open Accounts on Phone"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact"
+                      disabled={!serial.trim() || prereqBusy !== null || busy !== null}
+                      title="Open Developer Options on the phone (e.g. ColorOS 'Disable permission monitoring' or Xiaomi 'USB debugging Security settings')"
+                      onClick={() => void handleOpenDeviceSettings("DEVELOPER")}
+                    >
+                      {prereqBusy === "SETTINGS_DEVELOPER" ? "Opening..." : "Open Developer Options"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      disabled={!serial.trim() || prereqBusy !== null || busy !== null || Boolean(sanitizePrereq?.deviceOwnerActive)}
+                      title="Run governed ADB dpm set-device-owner for silent cryptographic wipe (requires 0 accounts)"
+                      onClick={() => void handleProvisionDeviceOwner()}
+                    >
+                      {prereqBusy === "PROVISION_DO"
+                        ? "Enrolling..."
+                        : sanitizePrereq?.deviceOwnerActive
+                          ? "Device Owner Enrolled"
+                          : "Enroll Device Owner (Auto)"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-compact"
+                      disabled={!serial.trim() || prereqBusy !== null || busy !== null}
+                      title="Universal cross-brand fallback: launch the phone's official Factory Reset UI directly on screen"
+                      onClick={() => void handleAssistedReset("SETTINGS_UI")}
+                    >
+                      {prereqBusy === "ASSISTED_SETTINGS_UI"
+                        ? "Launching..."
+                        : "Assisted Reset: Launch Reset UI"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-compact"
+                      disabled={!serial.trim() || prereqBusy !== null || busy !== null}
+                      title="Universal hardware fallback: reboot the phone directly into Android Recovery Mode to run Wipe Data / Format Data"
+                      onClick={() => void handleAssistedReset("RECOVERY_REBOOT")}
+                    >
+                      {prereqBusy === "ASSISTED_RECOVERY_REBOOT"
+                        ? "Rebooting..."
+                        : "Assisted Reset: Reboot to Recovery"}
+                    </button>
+                  </div>
+
+                  {prereqNotice && (
+                    <div className="band band-note oem-notice" role="status">
+                      <strong>SANITIZATION READINESS</strong>
+                      <span>{prereqNotice}</span>
+                    </div>
+                  )}
+
+                  {assistedResetResult && assistedResetResult.nextSteps.length > 0 && (
+                    <div className="oem-guidance-box">
+                      <span className="card-label">
+                        Assisted Reset Instructions ({assistedResetResult.status})
+                      </span>
+                      <ol className="oem-guidance-list">
+                        {assistedResetResult.nextSteps.map((stepText, idx) => (
+                          <li key={idx}>{stepText}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+                </div>
+
                 <div className="action-row">
                   <button
                     type="button"
