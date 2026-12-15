@@ -221,7 +221,7 @@ pub async fn activation_status() -> ActivationStatusInfo {
 #[tauri::command]
 pub async fn activation_deactivate(
     host_state: tauri::State<'_, crate::commands::HostState>,
-) -> Result<(), String> {
+) -> Result<ActivationDecision, String> {
     let home = home();
     if home.as_os_str().is_empty() {
         return Err("Installation root could not be resolved".to_string());
@@ -253,6 +253,11 @@ pub async fn activation_deactivate(
     }
 
     log::info!("Workstation signed out: Host stopped, activation and entitlement stores cleared.");
-    Ok(())
+    Ok(ActivationDecision {
+        state: "needsActivation",
+        offline: false,
+        message: None,
+        terms_version: TERMS_VERSION,
+    })
 }
 

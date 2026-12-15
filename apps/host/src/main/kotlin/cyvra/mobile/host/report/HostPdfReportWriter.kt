@@ -119,7 +119,7 @@ class HostPdfReportWriter(
             val info = PDDocumentInformation()
             info.title = title
             info.author = "CYVORIQ Solutions"
-            info.creator = "CYVRA Mobile 2.2.0"
+            info.creator = "CYVRA Mobile 2.2.3"
             info.producer = "CYVRA Evidence Engine / Apache PDFBox 3.0.3"
             val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
             info.creationDate = cal
@@ -213,21 +213,45 @@ class HostPdfReportWriter(
             y -= 22f
         }
 
-        fun addKeyValue(key: String, value: String, keyWidth: Float = 160f) {
-            ensureSpace(14f)
-            val s = stream!!
-            s.beginText()
-            s.setFont(fontBold, 8.5f)
-            s.newLineAtOffset(40f, y)
-            s.showText(cleanText(key))
-            s.endText()
+        private fun wrapLines(text: String, maxChars: Int): List<String> {
+            val cleaned = cleanText(text).trim()
+            if (cleaned.isEmpty()) return listOf("")
+            if (cleaned.length <= maxChars) return listOf(cleaned)
+            val lines = mutableListOf<String>()
+            var remaining = cleaned
+            while (remaining.length > maxChars) {
+                val breakIdx = remaining.lastIndexOf(' ', maxChars).let { idx ->
+                    if (idx > maxChars / 2) idx else maxChars
+                }
+                lines.add(remaining.substring(0, breakIdx).trimEnd())
+                remaining = remaining.substring(breakIdx).trimStart()
+            }
+            if (remaining.isNotEmpty()) {
+                lines.add(remaining)
+            }
+            return lines
+        }
 
-            s.beginText()
-            s.setFont(fontRegular, 8.5f)
-            s.newLineAtOffset(40f + keyWidth, y)
-            s.showText(cleanText(value.take(75)))
-            s.endText()
-            y -= 13f
+        fun addKeyValue(key: String, value: String, keyWidth: Float = 160f) {
+            val maxValueChars = (((555f - (40f + keyWidth)) / 4.7f).toInt()).coerceIn(48, 76)
+            val wrapped = wrapLines(value, maxValueChars)
+            wrapped.forEachIndexed { index, line ->
+                ensureSpace(14f)
+                val s = stream!!
+                if (index == 0) {
+                    s.beginText()
+                    s.setFont(fontBold, 8.5f)
+                    s.newLineAtOffset(40f, y)
+                    s.showText(cleanText(key))
+                    s.endText()
+                }
+                s.beginText()
+                s.setFont(fontRegular, 8.5f)
+                s.newLineAtOffset(40f + keyWidth, y)
+                s.showText(line)
+                s.endText()
+                y -= 13f
+            }
         }
 
         fun addTableRow(cols: List<String>, widths: List<Float>, isBold: Boolean = false, isMono: Boolean = false) {
@@ -525,7 +549,7 @@ class HostPdfReportWriter(
         val gateEligible = lifecycleResult.eligibility.isEligible
         builder.addKeyValue("Eligibility Gate", if (gateEligible) "ELIGIBLE" else "BLOCKED_NOT_ELIGIBLE")
         if (lifecycleResult.blockReasons.isNotEmpty()) {
-            builder.addKeyValue("Gate Block Reason", lifecycleResult.blockReasons.first().take(75))
+            builder.addKeyValue("Gate Block Reason", lifecycleResult.blockReasons.first())
         }
         val barrierPassed = lifecycleResult.session?.barrier?.isBarrierPassed == true
         builder.addKeyValue("2-Step Confirmation Barrier", if (barrierPassed) "PASSED (OPERATOR CONFIRMED)" else "NOT_PASSED")

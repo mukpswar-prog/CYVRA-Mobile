@@ -27,7 +27,7 @@ class AgentAssessmentCollector(private val context: Context) {
     fun collectAssessment(sessionUuid: String?): JSONObject {
         val root = JSONObject()
         root.put("schemaVersion", "cyvra.agent.assessment.v2")
-        root.put("agentVersion", "2.2.0")
+        root.put("agentVersion", "2.2.3")
         root.put("agentPackage", context.packageName)
         root.put("sessionUuid", sessionUuid ?: "UNBOUND")
         root.put("timestampMs", System.currentTimeMillis())
@@ -205,14 +205,13 @@ class AgentAssessmentCollector(private val context: Context) {
         val isSamsung = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
 
         eval.put("deviceOwnerWipeSupported", isDO)
-        eval.put("cryptographicEraseSupported", isEncrypted)
-        eval.put("oemSecureEraseSupported", isSamsung)
+        eval.put("cryptographicEraseSupported", isDO && isEncrypted)
+        eval.put("oemSecureEraseSupported", isDO && isSamsung)
         eval.put("platformResetSupported", true)
 
         val recommendedMethod = when {
+            isDO && isEncrypted -> "PURGE_CRYPTOGRAPHIC_ERASE"
             isDO -> "CLEAR_DEVICE_OWNER_WIPE"
-            isEncrypted -> "PURGE_CRYPTOGRAPHIC_ERASE"
-            isSamsung -> "PURGE_OEM_SECURE_ERASE"
             else -> "CLEAR_PLATFORM_RESET"
         }
 

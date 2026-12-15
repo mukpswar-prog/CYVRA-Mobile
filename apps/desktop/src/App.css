@@ -74,7 +74,9 @@
 /* Exactly two pills: the engine on this PC, and the phones it can see. */
 .header-pills {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-1);
 }
 
@@ -1517,14 +1519,15 @@
  * header reads as typeset rather than accidentally split. `aria-label` still
  * carries the full unbroken name for assistive technology. */
 .col-stage {
-  white-space: pre-line;
-  overflow-wrap: break-word;
+  white-space: nowrap;
 }
 
 .monitor-grid thead th.col-stage {
   font-size: 10px;
-  letter-spacing: 0.02em;
-  line-height: 12px;
+  letter-spacing: 0.01em;
+  line-height: 13px;
+  padding: 6px 2px;
+  text-align: center;
 }
 
 .monitor-grid tbody td {
@@ -1547,7 +1550,7 @@
  * only one allowed to absorb the remainder. Every other column is fixed so the
  * two panels stay aligned. */
 .col-slot {
-  width: 26px;
+  width: 24px;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -1556,7 +1559,7 @@
   text-align: center;
 }
 .col-id {
-  width: 72px;
+  width: 82px;
 }
 .col-model {
   width: auto;
@@ -1569,17 +1572,16 @@
   text-overflow: ellipsis;
 }
 .col-stage {
-  /* 56px rather than 52px: the extra 4px is what lets the soft-hyphenated
-     syllable of "Applica-tions" fit, so the header breaks with a visible
-     hyphen instead of mid-letter. See the header rule above. */
-  width: 56px;
+  /* 66px keeps "Hardware", "Applications", "Sanitization", and "Verification"
+     on one clean horizontal line with zero mid-word orphan breaks. */
+  width: 66px;
   text-align: center;
 }
 .col-overall {
-  width: 78px;
+  width: 74px;
 }
 .col-actions {
-  width: 30px;
+  width: 28px;
   text-align: center;
 }
 
@@ -1949,8 +1951,33 @@ td.col-stage.hue-green .stage-seg {
 }
 
 .detail-activity {
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--muted);
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.detail-activity.is-ok {
+  color: var(--ok-ink);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.detail-activity.is-failed {
+  color: var(--danger-ink);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+
+.detail-activity.is-in-progress {
+  color: var(--amber-ink);
+  background: var(--amber-soft);
+  border-color: var(--amber-line);
 }
 
 /* ---- Legend -------------------------------------------------------------- */
@@ -2634,6 +2661,18 @@ td.col-stage.hue-green .stage-seg {
   border: 1px solid #bae6fd;
 }
 
+.slot-method-badge.badge-do {
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+}
+
+.slot-method-badge.badge-unsupported {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+}
+
 .badge-qualified {
   display: inline-block;
   font-size: 10px;
@@ -2643,6 +2682,17 @@ td.col-stage.hue-green .stage-seg {
   background: #dcfce7;
   color: #15803d;
   border: 1px solid #bbf7d0;
+}
+
+.badge-unqualified {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
 }
 
 .detail-highlight-method {
@@ -2755,6 +2805,72 @@ td.col-stage.hue-green .stage-seg {
 
 .text-warn {
   color: #b45309;
+}
+
+/* --- Version 2.2.3 Zero-Credit Notice, Advanced Sanitize Disclosure & Unified Step 5 --- */
+.band-quota-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-card);
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+}
+
+.band-quota-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.band-quota-copy strong {
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: #92400e;
+}
+
+.band-quota-copy span {
+  font-size: 13px;
+  color: #78350f;
+}
+
+.advanced-sanitize-disclosure {
+  margin-top: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.advanced-sanitize-disclosure summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.advanced-sanitize-disclosure[open] summary {
+  color: var(--graphite);
+  margin-bottom: 10px;
+}
+
+.advanced-sanitize-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.attestation-unified-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 

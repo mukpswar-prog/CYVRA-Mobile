@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 @Serializable
 data class AgentNativeTelemetry(
     val schemaVersion: String = "cyvra.agent.assessment.v2",
-    val agentVersion: String = "2.2.0",
+    val agentVersion: String = "2.2.3",
     val deviceLifecycleId: String? = null,
     val sessionUuid: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
@@ -89,7 +89,7 @@ class HostAgentDeploymentOrchestrator(
 ) {
     companion object {
         const val AGENT_PACKAGE = "com.cyvra.sanitization"
-        const val TARGET_VERSION = "2.2.0"
+        const val TARGET_VERSION = "2.2.3"
         const val ASSESSMENT_DEVICE_PATH = "/data/local/tmp/cyvra-agent-assessment.json"
 
         /**
@@ -302,32 +302,60 @@ class HostAgentDeploymentOrchestrator(
             val hw = element["hardware"]?.jsonObject
             val storage = element["storage"]?.jsonObject
             val sec = element["security"]?.jsonObject
+            val mgmt = element["management"]?.jsonObject
             val sys = element["system"]?.jsonObject
             val qual = element["methodQualification"]?.jsonObject
+
+            val apiLevel = sys?.get("apiLevel")?.jsonPrimitive?.intOrNull
+                ?: sys?.get("sdkInt")?.jsonPrimitive?.intOrNull
+                ?: 0
+            val isStorageEncrypted = storage?.get("isStorageEncrypted")?.jsonPrimitive?.booleanOrNull
+                ?: sec?.get("isEncrypted")?.jsonPrimitive?.booleanOrNull
+                ?: false
+            val isFbeEncrypted = storage?.get("isFbeEncrypted")?.jsonPrimitive?.booleanOrNull
+                ?: (isStorageEncrypted && apiLevel >= 28)
+            val hasStrongBox = sec?.get("hasStrongBox")?.jsonPrimitive?.booleanOrNull ?: false
+            val isKeyStoreHardwareBacked = sec?.get("isKeyStoreHardwareBacked")?.jsonPrimitive?.booleanOrNull
+                ?: (hasStrongBox || apiLevel >= 28)
+            val deviceOwnerActive = sec?.get("deviceOwnerActive")?.jsonPrimitive?.booleanOrNull
+                ?: mgmt?.get("isDeviceOwner")?.jsonPrimitive?.booleanOrNull
+                ?: false
 
             AgentNativeTelemetry(
                 schemaVersion = element["schemaVersion"]?.jsonPrimitive?.content ?: "cyvra.agent.assessment.v2",
                 agentVersion = element["agentVersion"]?.jsonPrimitive?.content ?: TARGET_VERSION,
                 deviceLifecycleId = lifecycleId,
                 sessionUuid = sessionUuid,
-                timestamp = element["timestamp"]?.jsonPrimitive?.content?.toLongOrNull() ?: System.currentTimeMillis(),
-                socModel = hw?.get("socModel")?.jsonPrimitive?.content,
+                timestamp = element["timestamp"]?.jsonPrimitive?.content?.toLongOrNull()
+                    ?: element["timestampMs"]?.jsonPrimitive?.content?.toLongOrNull()
+                    ?: System.currentTimeMillis(),
+                socModel = hw?.get("socModel")?.jsonPrimitive?.content
+                    ?: hw?.get("hardware")?.jsonPrimitive?.content,
                 manufacturer = hw?.get("manufacturer")?.jsonPrimitive?.content,
                 model = hw?.get("model")?.jsonPrimitive?.content,
-                buildFingerprint = hw?.get("buildFingerprint")?.jsonPrimitive?.content,
+                buildFingerprint = hw?.get("buildFingerprint")?.jsonPrimitive?.content
+                    ?: sys?.get("buildFingerprint")?.jsonPrimitive?.content,
                 androidVersion = sys?.get("androidVersion")?.jsonPrimitive?.content,
-                apiLevel = sys?.get("apiLevel")?.jsonPrimitive?.intOrNull ?: 0,
-                totalStorageBytes = storage?.get("totalBytes")?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
-                availableStorageBytes = storage?.get("availableBytes")?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
-                isFbeEncrypted = storage?.get("isFbeEncrypted")?.jsonPrimitive?.booleanOrNull ?: false,
+                apiLevel = apiLevel,
+                totalStorageBytes = storage?.get("totalBytes")?.jsonPrimitive?.content?.toLongOrNull()
+                    ?: storage?.get("dataTotalBytes")?.jsonPrimitive?.content?.toLongOrNull()
+                    ?: 0L,
+                availableStorageBytes = storage?.get("availableBytes")?.jsonPrimitive?.content?.toLongOrNull()
+                    ?: storage?.get("dataAvailBytes")?.jsonPrimitive?.content?.toLongOrNull()
+                    ?: 0L,
+                isFbeEncrypted = isFbeEncrypted,
                 isFdeEncrypted = storage?.get("isFdeEncrypted")?.jsonPrimitive?.booleanOrNull ?: false,
-                isStorageEncrypted = storage?.get("isStorageEncrypted")?.jsonPrimitive?.booleanOrNull ?: false,
-                encryptionState = storage?.get("encryptionState")?.jsonPrimitive?.content ?: "UNENCRYPTED",
-                isKeyStoreHardwareBacked = sec?.get("isKeyStoreHardwareBacked")?.jsonPrimitive?.booleanOrNull ?: false,
-                hasStrongBox = sec?.get("hasStrongBox")?.jsonPrimitive?.booleanOrNull ?: false,
-                keyStoreSecurityLevel = sec?.get("keyStoreSecurityLevel")?.jsonPrimitive?.content ?: "SOFTWARE",
-                screenLockPresent = sec?.get("screenLockPresent")?.jsonPrimitive?.booleanOrNull ?: false,
-                deviceOwnerActive = sec?.get("deviceOwnerActive")?.jsonPrimitive?.booleanOrNull ?: false,
+                isStorageEncrypted = isStorageEncrypted,
+                encryptionState = storage?.get("encryptionState")?.jsonPrimitive?.content
+                    ?: if (isFbeEncrypted) "FILE_BASED_ENCRYPTED" else if (isStorageEncrypted) "ENCRYPTED" else "UNENCRYPTED",
+                isKeyStoreHardwareBacked = isKeyStoreHardwareBacked,
+                hasStrongBox = hasStrongBox,
+                keyStoreSecurityLevel = sec?.get("keyStoreSecurityLevel")?.jsonPrimitive?.content
+                    ?: if (hasStrongBox) "STRONGBOX" else if (isKeyStoreHardwareBacked) "TEE" else "SOFTWARE",
+                screenLockPresent = sec?.get("screenLockPresent")?.jsonPrimitive?.booleanOrNull
+                    ?: sec?.get("isDeviceSecure")?.jsonPrimitive?.booleanOrNull
+                    ?: false,
+                deviceOwnerActive = deviceOwnerActive,
                 deviceOwnerPackage = sec?.get("deviceOwnerPackage")?.jsonPrimitive?.content,
                 isProfileOwner = sec?.get("isProfileOwner")?.jsonPrimitive?.booleanOrNull ?: false,
                 recommendedMethod = qual?.get("recommendedMethod")?.jsonPrimitive?.content ?: "CLEAR_PLATFORM_RESET",
@@ -356,7 +384,8 @@ class HostAgentDeploymentOrchestrator(
         val isEnc = crypto.equals("encrypted", ignoreCase = true)
 
         val policy = adbClient.runShell(serial, "dumpsys device_policy")
-        val isOwner = policy.isSuccess && policy.stdout.contains("Device Owner")
+        val isOwner = policy.isSuccess &&
+            cyvra.mobile.host.sanitization.HostDestructiveWipeProvider.parseDeviceOwnerPresent(policy.stdout)
 
         return AgentNativeTelemetry(
             deviceLifecycleId = lifecycleId,
@@ -370,7 +399,7 @@ class HostAgentDeploymentOrchestrator(
             encryptionState = if (isFbe) "FILE_BASED_ENCRYPTED" else if (isEnc) "ENCRYPTED" else "UNENCRYPTED",
             isKeyStoreHardwareBacked = api >= 28, // Standard hardware Keymaster on modern Android
             deviceOwnerActive = isOwner,
-            recommendedMethod = if (isOwner) "CLEAR_DEVICE_OWNER_WIPE" else if (isFbe) "PURGE_CRYPTOGRAPHIC_ERASE" else "CLEAR_PLATFORM_RESET",
+            recommendedMethod = if (isOwner && isFbe) "PURGE_CRYPTOGRAPHIC_ERASE" else if (isOwner) "CLEAR_DEVICE_OWNER_WIPE" else "CLEAR_PLATFORM_RESET",
         )
     }
 
@@ -384,5 +413,13 @@ class HostAgentDeploymentOrchestrator(
      */
     fun removeSession(serial: String) {
         sessions.remove(serial)
+    }
+
+    /**
+     * Evicts cached sessions for serials no longer present on the USB/ADB bus so reconnecting
+     * a device always runs a fresh handshake and assessment.
+     */
+    fun pruneDisconnected(activeSerials: Set<String>) {
+        sessions.keys.removeIf { it !in activeSerials }
     }
 }

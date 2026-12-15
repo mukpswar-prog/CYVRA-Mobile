@@ -13,8 +13,8 @@ android {
         // Android 8.0+ floor as the evidence app, so the proof exercises the real floor.
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "2.2.0"
+        versionCode = 5
+        versionName = "2.2.3"
     }
 
     val signingMode = (project.findProperty("cyvra.signing.mode") as? String)?.trim()?.lowercase()
