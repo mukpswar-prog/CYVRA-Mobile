@@ -315,7 +315,7 @@ class SanitizationBroadcastReceiver(
     )
 
     companion object {
-        const val AGENT_VERSION = "2.2.0"
+        const val AGENT_VERSION = "2.2.3"
         const val HANDSHAKE_ACTION = "com.cyvra.sanitization.HANDSHAKE"
         const val ASSESS_ACTION = "com.cyvra.sanitization.ASSESS"
         const val ARM_ACTION = "com.cyvra.sanitization.ARM"

@@ -72,10 +72,30 @@ object HostSanitizationQualificationEngine {
             )
         }
 
-        // 2. Clear: Device Owner Wipe (Enterprise Managed Route)
+        // 2. Purge: Cryptographic Erase (Active Device Owner + FBE + Hardware-backed KeyStore / TEE)
+        if (deviceOwnerActive && isFbeEncrypted && isKeyStoreHardwareBacked) {
+            reasons.add("Target device has active CYVRA Device Owner privilege.")
+            reasons.add("File-Based Encryption (FBE) is active on user storage.")
+            reasons.add(
+                if (hasStrongBox) "Hardware KeyStore is backed by dedicated StrongBox Keymaster."
+                else "Hardware KeyStore is backed by Trusted Execution Environment (TEE)."
+            )
+            reasons.add("DevicePolicyManager wipeData destroys wrapped storage keys, rendering user data cryptographically unrecoverable.")
+            return SanitizationQualification(
+                qualifiedMethod = SanitizationMethodType.PURGE_CRYPTOGRAPHIC_ERASE,
+                methodKey = "PURGE_CRYPTOGRAPHIC_ERASE",
+                methodDisplayName = "Cryptographic Erase (Device Owner + Hardware TEE/FBE)",
+                standardsCitation = "NIST SP 800-88 Rev. 2 Purge (Cryptographic Erase §4.8)",
+                isPurgeLevel = true,
+                eligibilityReasons = reasons,
+                limitations = limitations,
+            )
+        }
+
+        // 3. Clear: Device Owner Wipe (Enterprise Managed Route)
         if (deviceOwnerActive) {
             reasons.add("Target device has active CYVRA Device Owner privilege.")
-            reasons.add("DevicePolicyManager wipeData authorized to initiate cryptographic erasure and system partition reset.")
+            reasons.add("DevicePolicyManager wipeData authorized to initiate managed factory reset.")
             return SanitizationQualification(
                 qualifiedMethod = SanitizationMethodType.CLEAR_DEVICE_OWNER_WIPE,
                 methodKey = "CLEAR_DEVICE_OWNER_WIPE",
@@ -88,49 +108,15 @@ object HostSanitizationQualificationEngine {
         }
 
         limitations.add("Target device lacks Device Owner privilege (enterprise management provisioning absent).")
-
-        // 3. Purge: Cryptographic Erase (FBE + Hardware-backed KeyStore / TEE)
         if (isFbeEncrypted && isKeyStoreHardwareBacked) {
-            reasons.add("File-Based Encryption (FBE) is active on user storage.")
-            reasons.add(
-                if (hasStrongBox) "Hardware KeyStore is backed by dedicated StrongBox Keymaster."
-                else "Hardware KeyStore is backed by Trusted Execution Environment (TEE)."
-            )
-            reasons.add("Cryptographic key destruction invalidates all wrapped storage keys, rendering raw data permanently unrecoverable.")
-            return SanitizationQualification(
-                qualifiedMethod = SanitizationMethodType.PURGE_CRYPTOGRAPHIC_ERASE,
-                methodKey = "PURGE_CRYPTOGRAPHIC_ERASE",
-                methodDisplayName = "Cryptographic Erase (Hardware-Backed TEE/FBE)",
-                standardsCitation = "NIST SP 800-88 Rev. 2 Purge (Cryptographic Erase §4.8)",
-                isPurgeLevel = true,
-                eligibilityReasons = reasons,
-                limitations = limitations,
-            )
+            limitations.add("FBE + hardware KeyStore detected; silent cryptographic wipe unlocks once Device Owner is enrolled (0 active accounts).")
         }
 
-        // 4. Purge: OEM Proprietary Secure Erase
-        val normMfr = manufacturer?.trim()?.lowercase() ?: ""
-        val isSamsungKnox = normMfr.contains("samsung")
-        val isPixelTitan = normMfr.contains("google")
-        if ((isSamsungKnox || isPixelTitan) && (apiLevel ?: 0) >= 28) {
-            reasons.add("Hardware platform $manufacturer supports OEM secure erase protocols.")
-            reasons.add("Storage controller supports block-level sanitize and hardware key revocation.")
-            return SanitizationQualification(
-                qualifiedMethod = SanitizationMethodType.PURGE_OEM_SECURE_ERASE,
-                methodKey = "PURGE_OEM_SECURE_ERASE",
-                methodDisplayName = "OEM Hardware-Backed Secure Erase (${manufacturer?.uppercase()})",
-                standardsCitation = "NIST SP 800-88 Rev. 2 Purge (OEM Block Sanitize)",
-                isPurgeLevel = true,
-                eligibilityReasons = reasons,
-                limitations = limitations,
-            )
-        }
-
-        // 5. Clear: Consumer Platform Factory Reset
+        // 4. Clear: Consumer Platform Factory Reset (Assisted Reset available across all Android OEMs)
         if ((apiLevel ?: 26) >= 26) {
             reasons.add("Standard Android platform environment (API ${apiLevel ?: 26}) verified.")
-            reasons.add("Platform factory reset will clear user partitions, caches, and installed third-party applications.")
-            limitations.add("Consumer platform reset does not provide NIST Purge cryptographic key wipe guarantee.")
+            reasons.add("Universal Assisted Platform Reset clears user partitions, caches, and third-party applications.")
+            limitations.add("Consumer platform reset requires Device Owner enrollment for silent execution, or Assisted Platform Reset.")
             return SanitizationQualification(
                 qualifiedMethod = SanitizationMethodType.CLEAR_PLATFORM_RESET,
                 methodKey = "CLEAR_PLATFORM_RESET",

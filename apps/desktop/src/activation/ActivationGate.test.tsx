@@ -77,5 +77,35 @@ describe("ActivationGate", () => {
       expect(screen.queryByTestId("workspace")).not.toBeInTheDocument();
       expect(launchCalls()).toHaveLength(1);
     });
+
+    it("transitions cleanly to Sign in & Activate on Sign Out even if backend returns null", async () => {
+      const { fireEvent } = await import("@testing-library/react");
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "activation_launch") return ENTER;
+        if (cmd === "activation_deactivate") return null;
+        return null;
+      });
+      vi.resetModules();
+      const { ActivationGate, useActivation } = await import("./ActivationGate");
+      function SignOutTrigger() {
+        const { signOut } = useActivation();
+        return (
+          <button type="button" onClick={() => void signOut()}>
+            Trigger Sign Out
+          </button>
+        );
+      }
+
+      render(
+        <ActivationGate>
+          <SignOutTrigger />
+        </ActivationGate>,
+      );
+
+      const btn = await screen.findByText("Trigger Sign Out");
+      fireEvent.click(btn);
+
+      expect(await screen.findByText("Sign in & Activate")).toBeInTheDocument();
+    });
   });
 });

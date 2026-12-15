@@ -201,12 +201,21 @@ class HostProtocolDispatcher(
      * supplies a custom runner.
      */
     private var cachedAdbClient: AdbClient? = null
+    private var cachedAgentOrchestrator: HostAgentDeploymentOrchestrator? = null
 
     @Synchronized
     private fun adbClientFor(adbBinary: java.io.File): AdbClient {
         cachedAdbClient?.let { return it }
         val built = adbClientFactory(adbBinary)
         cachedAdbClient = built
+        return built
+    }
+
+    @Synchronized
+    private fun agentOrchestratorFor(client: AdbClient): HostAgentDeploymentOrchestrator {
+        cachedAgentOrchestrator?.let { return it }
+        val built = HostAgentDeploymentOrchestrator(client)
+        cachedAgentOrchestrator = built
         return built
     }
 
@@ -449,11 +458,19 @@ class HostProtocolDispatcher(
                 )
             }
 
-            val client = adbClientFactory(adbBinary)
+            val client = adbClientFor(adbBinary)
             val devices = client.listDevices()
             val probeAgent = (request.payload["probeAgent"] as? JsonPrimitive)?.booleanOrNull ?: false
             val deployAgent = (request.payload["deployAgent"] as? JsonPrimitive)?.booleanOrNull ?: false
             val targetSerial = request.stringPayload(KEY_SERIAL)
+
+            if (probeAgent || deployAgent) {
+                val activeAuthorizedSerials = devices
+                    .filter { it.state == "device" }
+                    .map { it.serial }
+                    .toSet()
+                agentOrchestratorFor(client).pruneDisconnected(activeAuthorizedSerials)
+            }
 
             okResponse(
                 request,
@@ -498,16 +515,24 @@ class HostProtocolDispatcher(
 
         if ((probeAgent || deployAgent) && descriptor.state == "device") {
             try {
-                val orchestrator = HostAgentDeploymentOrchestrator(client)
-                val session = orchestrator.ensureAgentReady(descriptor.serial)
-                put("agentInstalled", session.agentInstalled)
-                put("agentStatus", session.deploymentStatus)
-                session.agentVersion?.let { put("agentVersion", it) }
-                put("scanCapability", "SCAN_CAPABILITY_READY")
-                put("sanitizationCapability", session.qualification.qualifiedMethod.name)
-                put("qualifiedMethod", session.qualification.qualifiedMethod.name)
-                put("deviceLifecycleId", session.deviceLifecycleId)
-                put("opaqueReference", session.opaqueReference)
+                val orchestrator = agentOrchestratorFor(client)
+                // Avoid hammering ADB on a device that is actively running a diagnostic scan;
+                // reuse its cached session immediately during parallel multi-device scans.
+                val session = if (isScanInFlight(descriptor.serial)) {
+                    orchestrator.getSession(descriptor.serial)
+                } else {
+                    orchestrator.ensureAgentReady(descriptor.serial)
+                }
+                if (session != null) {
+                    put("agentInstalled", session.agentInstalled)
+                    put("agentStatus", session.deploymentStatus)
+                    session.agentVersion?.let { put("agentVersion", it) }
+                    put("scanCapability", "SCAN_CAPABILITY_READY")
+                    put("sanitizationCapability", session.qualification.qualifiedMethod.name)
+                    put("qualifiedMethod", session.qualification.qualifiedMethod.name)
+                    put("deviceLifecycleId", session.deviceLifecycleId)
+                    put("opaqueReference", session.opaqueReference)
+                }
             } catch (e: Exception) {
                 val bridge = HostAndroidComponentBridge(client, descriptor.serial)
                 val (installed, status) = if (deployAgent) {
@@ -1687,6 +1712,7 @@ class HostProtocolDispatcher(
             val client = adbClientFor(adbBinary)
             val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
             val (ok, message) = wipe.provisionDeviceOwner()
+            cachedAgentOrchestrator?.removeSession(targetSerial)
             val prereq = wipe.inspectPrerequisites()
             okResponse(
                 request,

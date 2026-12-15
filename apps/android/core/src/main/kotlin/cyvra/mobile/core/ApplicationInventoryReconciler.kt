@@ -294,12 +294,19 @@ object ApplicationInventoryReconciler {
             }
 
         // Two different known enabled states: canonical value becomes UNKNOWN, conflict kept.
+        // Android's COMPONENT_ENABLED_STATE_DEFAULT (S1=DEFAULT) means "manifest default active";
+        // when the counterpart source concurrently observes ENABLED, both agree the app is active.
+        val defaultMatchesEnabled =
+            (s1Enabled == ApplicationEnabledState.DEFAULT && s2Enabled == ApplicationEnabledState.ENABLED) ||
+                (s1Enabled == ApplicationEnabledState.ENABLED && s2Enabled == ApplicationEnabledState.DEFAULT)
+
         val enabledConflict =
             if (s1Enabled != null &&
                 s2Enabled != null &&
                 s1Enabled != ApplicationEnabledState.UNKNOWN &&
                 s2Enabled != ApplicationEnabledState.UNKNOWN &&
-                s1Enabled != s2Enabled
+                s1Enabled != s2Enabled &&
+                !defaultMatchesEnabled
             ) {
                 ApplicationInventoryConflict.EnabledState(packageName, s1Enabled, s2Enabled)
             } else {
@@ -318,6 +325,7 @@ object ApplicationInventoryReconciler {
 
         val enabledState = when {
             enabledConflict != null -> ApplicationEnabledState.UNKNOWN
+            defaultMatchesEnabled -> ApplicationEnabledState.ENABLED
             s1Enabled != null && s2Enabled != null -> if (s1Enabled != ApplicationEnabledState.UNKNOWN) {
                 s1Enabled
             } else {

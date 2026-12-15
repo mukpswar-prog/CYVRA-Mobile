@@ -17,6 +17,7 @@ export interface ChecklistCheck {
   id: string;
   title: string;
   category?: string;
+  priority?: string;
   description?: string;
 }
 
@@ -27,21 +28,30 @@ export interface OperatorAttestationScreenProps {
   activeOperatorId: string;
   onOpenOperatorModal: () => void;
   onRecordAttestation: (serial: string, answers: Record<string, string>) => Promise<void>;
+  onBackToInspection?: () => void;
   checklistCatalogue: ChecklistCheck[];
   checklistOutcomes: string[];
   slotAnswers: Record<string, Record<string, string>>; // slotLabel -> { checkId: outcome }
   onUpdateAnswer: (slotLabel: string, checkId: string, outcome: string) => void;
   busy: boolean;
+  loadingChecklist?: boolean;
   error: string | null;
 }
 
+function cleanScopeText(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  return raw
+    .replace(/\s*Workbook boundary:.*$/i, "")
+    .trim() || undefined;
+}
+
 const DEFAULT_CHECKS: ChecklistCheck[] = [
-  { id: "PHY-001", category: "Physical Casing", title: "Enclosure and Chassis Integrity", description: "Enclosure free of cracks, structural bends, punctures, or unauthorized opening." },
-  { id: "PHY-002", category: "Display & Glass", title: "Screen Surface and Touch Assembly", description: "Front glass free of spider cracks, delamination, deep scoring, or lifting." },
-  { id: "PHY-003", category: "Battery Safety", title: "Battery Enclosure and Swelling Check", description: "No swelling, bulging, heat discoloration, sweet odor, or frame separation." },
-  { id: "PHY-004", category: "Port & Connector", title: "USB Connector & Charging Pins", description: "USB port pins intact, free of debris, corrosion, burn marks, or mechanical looseness." },
-  { id: "PHY-005", category: "Camera & Optics", title: "Lens Integrity & Optical Covers", description: "Front and rear camera glass free of cracks, clouding, condensation, or obstruction." },
-  { id: "PHY-006", category: "Tamper Evidence", title: "Hardware Tamper-Evident Seals", description: "Factory warranty stickers, screws, and internal liquid ingress indicators (LDI) uncompromised." },
+  { id: "PHY-001", priority: "P1", category: "Physical Casing", title: "Enclosure and Chassis Integrity", description: "Enclosure free of cracks, structural bends, punctures, or unauthorized opening." },
+  { id: "PHY-002", priority: "P1", category: "Display & Glass", title: "Screen Surface and Touch Assembly", description: "Front glass free of spider cracks, delamination, deep scoring, or lifting." },
+  { id: "PHY-003", priority: "P1", category: "Battery Safety", title: "Battery Enclosure and Swelling Check", description: "No swelling, bulging, heat discoloration, sweet odor, or frame separation." },
+  { id: "PHY-004", priority: "P1", category: "Port & Connector", title: "USB Connector & Charging Pins", description: "USB port pins intact, free of debris, corrosion, burn marks, or mechanical looseness." },
+  { id: "PHY-005", priority: "P1", category: "Camera & Optics", title: "Lens Integrity & Optical Covers", description: "Front and rear camera glass free of cracks, clouding, condensation, or obstruction." },
+  { id: "PHY-006", priority: "P1", category: "Tamper Evidence", title: "Hardware Tamper-Evident Seals", description: "Factory warranty stickers, screws, and internal liquid ingress indicators (LDI) uncompromised." },
 ];
 
 const DEFAULT_OUTCOMES = ["PASSED", "FAILED", "NOT_PERFORMED", "UNRESOLVED"];
@@ -53,11 +63,13 @@ export function OperatorAttestationScreen({
   activeOperatorId,
   onOpenOperatorModal,
   onRecordAttestation,
+  onBackToInspection,
   checklistCatalogue,
   checklistOutcomes,
   slotAnswers,
   onUpdateAnswer,
   busy,
+  loadingChecklist = false,
   error,
 }: OperatorAttestationScreenProps) {
   const [filter, setFilter] = useState<"all" | "assigned" | "unassigned">("all");
@@ -106,10 +118,21 @@ export function OperatorAttestationScreen({
     <div className="workspace attestation-screen">
       <div className="attestation-head">
         <div>
-          <h1 className="page-title">Operator Physical Attestation</h1>
+          <div className="attestation-title-row">
+            <h1 className="page-title">Operator Physical Attestation</h1>
+            {onBackToInspection && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                onClick={onBackToInspection}
+              >
+                &larr; Back to Inspection
+              </button>
+            )}
+          </div>
           <p className="workflow-note">
             Identity-bound physical hardware inspection for bench slots CYVRA.01 through CYVRA.50.
-            Human physical observations remain distinct from software-collected evidence.
+            Human physical observations are sealed separately from software-collected telemetry.
           </p>
         </div>
 
@@ -274,27 +297,42 @@ export function OperatorAttestationScreen({
             )}
 
             <div className="checks-table-container">
+              {loadingChecklist && (
+                <div className="checklist-loading-bar" role="status">
+                  Loading ratified physical inspection checklist from workstation engine...
+                </div>
+              )}
               <table className="checks-table">
                 <thead>
                   <tr>
-                    <th className="col-check-id">ID</th>
-                    <th className="col-check-info">Physical Observation &amp; Scope</th>
-                    <th className="col-check-actions">Attestation Verdict</th>
+                    <th className="col-check-id">Check ID</th>
+                    <th className="col-check-info">Physical Inspection Criterion</th>
+                    <th className="col-check-actions">Technician Verdict</th>
                   </tr>
                 </thead>
                 <tbody>
                   {effectiveChecks.map((check) => {
                     const selectedOutcome = currentAnswers[check.id];
+                    const scopeText = cleanScopeText(check.description);
 
                     return (
                       <tr key={check.id} className={selectedOutcome ? "is-answered" : "is-unanswered"}>
                         <td className="col-check-id">
                           <span className="check-id-badge">{check.id}</span>
+                          {check.priority && (
+                            <span
+                              className={`check-priority-badge ${
+                                check.priority === "P0" ? "is-p0" : "is-p1"
+                              }`}
+                            >
+                              {check.priority}
+                            </span>
+                          )}
                         </td>
                         <td className="col-check-info">
                           <span className="check-category">{check.category ?? "Hardware Integrity"}</span>
                           <strong className="check-title">{check.title}</strong>
-                          {check.description && <p className="check-desc">{check.description}</p>}
+                          {scopeText && <p className="check-desc">{scopeText}</p>}
                         </td>
                         <td className="col-check-actions">
                           <div className="outcome-btn-group" role="radiogroup" aria-label={`Outcome for ${check.id}`}>

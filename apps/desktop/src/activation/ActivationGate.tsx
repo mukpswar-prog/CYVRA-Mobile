@@ -46,14 +46,36 @@ const NO_ENTRY: ActivationDecision = {
   termsVersion: "",
 };
 
+const SIGNED_OUT_DECISION: ActivationDecision = {
+  state: "needsActivation",
+  offline: false,
+  message: null,
+  termsVersion: "V1.0-DRAFT",
+};
+
+function isActivationDecision(value: unknown): value is ActivationDecision {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { state?: unknown }).state === "string"
+  );
+}
+
 async function decide(command: string, args?: Record<string, unknown>) {
   try {
-    return await invoke<ActivationDecision>(command, args);
+    const result = await invoke<unknown>(command, args);
+    if (isActivationDecision(result)) {
+      return result;
+    }
+    if (command === "activation_deactivate") {
+      return SIGNED_OUT_DECISION;
+    }
+    return NO_ENTRY;
   } catch (error) {
     // An internal cause, not a licence verdict: it may be logged, and it may
     // not be shown, because the screen has nowhere to put it that is not a lie.
     console.error(`${command} failed`, error);
-    return NO_ENTRY;
+    return command === "activation_deactivate" ? SIGNED_OUT_DECISION : NO_ENTRY;
   }
 }
 

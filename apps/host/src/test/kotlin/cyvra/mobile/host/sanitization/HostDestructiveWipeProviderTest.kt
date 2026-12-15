@@ -234,4 +234,32 @@ class HostDestructiveWipeProviderTest {
         assertEquals(WipeTriggerOutcome.NOT_ISSUED, outcome.outcome)
         assertTrue(outcome.reason.orEmpty().contains("FAILED_NOT_DEVICE_OWNER"), outcome.reason.orEmpty())
     }
+
+    @Test
+    fun `agent orchestrator parses Android 16 sdkInt and management isDeviceOwner without falling back to UNSUPPORTED_METHOD`() {
+        val assessPayload = """{"schemaVersion":"cyvra.agent.assessment.v2","agentVersion":"2.2.3","timestampMs":1797337458000,"hardware":{"manufacturer":"OPPO","model":"CPH2693"},"storage":{"dataTotalBytes":109270000000,"dataAvailBytes":44170000000},"system":{"androidVersion":"16","sdkInt":36,"buildFingerprint":"OPPO/CPH2693IN:16"},"security":{"isEncrypted":true,"isDeviceSecure":false,"hasStrongBox":false},"management":{"isDeviceOwner":false,"isAdminActive":false},"methodQualification":{"recommendedMethod":"CLEAR_PLATFORM_RESET"}}"""
+        val runner = ProcessRunner { command, _ ->
+            val cmd = command.joinToString(" ")
+            when {
+                cmd.contains("dumpsys package com.cyvra.sanitization") ->
+                    DefaultProcessExecutionResult(0, "    versionName=2.2.3\n", "")
+                cmd.contains("-a com.cyvra.sanitization.HANDSHAKE") ->
+                    DefaultProcessExecutionResult(0, """Broadcast completed: result=-1, data="{"status":"READY"}"""", "")
+                cmd.contains("-a com.cyvra.sanitization.ASSESS") ->
+                    DefaultProcessExecutionResult(0, """Broadcast completed: result=-1, data="$assessPayload"""", "")
+                else -> DefaultProcessExecutionResult(0, "", "")
+            }
+        }
+        val orchestrator = cyvra.mobile.host.service.HostAgentDeploymentOrchestrator(
+            AdbClient(File("/mock/adb"), runner),
+        )
+        val session = orchestrator.ensureAgentReady("AEFAWOYLEME6HI8T")
+        assertEquals(36, session.assessment?.apiLevel)
+        assertTrue(session.assessment?.isStorageEncrypted == true)
+        assertFalse(session.assessment?.deviceOwnerActive == true)
+        assertEquals(
+            cyvra.mobile.core.SanitizationMethodType.CLEAR_PLATFORM_RESET,
+            session.qualification.qualifiedMethod,
+        )
+    }
 }

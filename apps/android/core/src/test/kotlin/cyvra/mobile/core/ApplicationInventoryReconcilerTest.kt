@@ -449,6 +449,17 @@ class ApplicationInventoryReconcilerTest {
     }
 
     @Test
+    fun defaultFromS1AndEnabledFromS2ReconcileToEnabledWithoutConflict() {
+        val inventory = ApplicationInventoryReconciler.reconcile(
+            s1 = s1Evidence(applications = listOf(s1Record("com.example.app", enabledState = ApplicationEnabledState.DEFAULT))),
+            s2 = s2Evidence(applications = listOf(s2Record("com.example.app", enabledState = ApplicationEnabledState.ENABLED))),
+        )
+
+        assertEquals(ApplicationEnabledState.ENABLED, recordOf(inventory, "com.example.app").enabledState)
+        assertEquals(emptyList(), inventory.conflicts)
+    }
+
+    @Test
     fun enabledUnknownPlusKnownPreservesTheKnownState() {
         val inventory = ApplicationInventoryReconciler.reconcile(
             s1 = s1Evidence(applications = listOf(s1Record("com.example.app"))),
