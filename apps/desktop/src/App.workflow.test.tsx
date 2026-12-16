@@ -73,6 +73,7 @@ describe("App desktop scan-to-seal workflow", () => {
     });
 
     render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
 
     expect(
       await screen.findByText(
@@ -143,6 +144,7 @@ describe("App desktop scan-to-seal workflow", () => {
     );
 
     render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
 
     // Wait for host connection and serial adoption so "Scan phone" is enabled
     const runScanBtn = await screen.findByText("Scan phone");
@@ -278,6 +280,7 @@ describe("App desktop scan-to-seal workflow", () => {
     );
 
     render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
 
     // Verify exact concise column headers and absence of Model / Make and Down-load columns
     expect((await screen.findAllByText("Hardware")).length).toBeGreaterThanOrEqual(2);
@@ -451,6 +454,7 @@ describe("App desktop scan-to-seal workflow", () => {
     );
 
     render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
 
     await screen.findByText(/LICENCE: ACTIVE/i, {}, { timeout: 10_000 });
     // Expand CYVRA.02 row to reveal per-device action buttons
@@ -515,18 +519,18 @@ describe("App desktop scan-to-seal workflow", () => {
     await waitFor(() => expect(slot1DownloadBtn).not.toBeDisabled(), { timeout: 10_000 });
   }, 45_000);
 
-  it("provides dedicated Sanitization & OEM page, Parallel Scan All toolbar, optional Attestation with stamped PDF, and removes Step 4 from Inspection", async () => {
+  it("provides 6-page v3.0.0 navigation (Setup Guide + AI, Pre-Check OEM, Device Scan, Erase & Verify, Physical Check, Credit Ledger) with tooltips and zero bleed", async () => {
     const sentCommands: Array<{ command: string; payload: Record<string, unknown> }> = [];
 
-    getVersionMock.mockResolvedValue("2.3.0");
+    getVersionMock.mockResolvedValue("3.0.0");
     invokeMock.mockImplementation(
       async (cmd: string, args?: { command?: string; payload?: string }) => {
         if (cmd === "get_host_info") {
           return {
             connected: true,
             protocolVersion: "1.0",
-            requestId: "init-230",
-            hostVersion: "2.3.0",
+            requestId: "init-300",
+            hostVersion: "3.0.0",
           };
         }
         if (cmd === "get_device_state") {
@@ -582,8 +586,46 @@ describe("App desktop scan-to-seal workflow", () => {
             return hostEnvelope("RUN_SCAN", "OK", {
               sessionUuid: `sess-${serial}`,
               serial,
-              enumerationCompleteness: "COMPLETE",
-              packageCount: 30,
+              enumerationCompleteness: "FILTERED",
+              effectiveCompleteness: "COMPLETE",
+              s2EnumerationCompleteness: "COMPLETE",
+              packageCount: 418,
+            });
+          }
+          if (hostCmd === "GET_OEM_INTELLIGENCE_STATUS") {
+            return hostEnvelope("GET_OEM_INTELLIGENCE_STATUS", "OK", {
+              engineVersion: "3.0.0",
+              catalogVersion: "3.0.0-seed.1",
+              signedStrategyCount: 16,
+              learnedRuleCount: 4,
+              totalVerifiedRuns: 12,
+              totalSelfHealedCount: 2,
+              fleetPlaybookVersion: "fleet-v3.0.0-6",
+              zeroPiiEnforced: true,
+              offlineReady: true,
+              predictions: [],
+              recentHealingEvents: [],
+            });
+          }
+          if (hostCmd === "AI_TROUBLESHOOT_DEVICE") {
+            return hostEnvelope("AI_TROUBLESHOOT_DEVICE", "OK", {
+              serial: parsedPayload.serial ?? "AEFAWOYLEME6HI8T",
+              headline: "OEM USB Security Toggle Required (ColorOS V16.0.0)",
+              plainEnglishRootCause: "ColorOS blocks USB Device Owner enrollment until Disable permission monitoring is enabled.",
+              oemMenuPath: "Settings → System & update → Developer options",
+              stepByStepFix: [
+                "Open Developer Options on the phone.",
+                "Turn ON Disable permission monitoring.",
+              ],
+              confidencePercent: 96,
+              source: "LOCAL_EXPERT_ENGINE",
+              safeActions: [
+                {
+                  actionId: "OPEN_DEV_OPTIONS",
+                  label: "Open Developer Options on Phone",
+                  tooltip: "Opens Developer Options directly on this phone.",
+                },
+              ],
             });
           }
           if (hostCmd === "SANITIZE_CHECK_PREREQUISITES") {
@@ -595,8 +637,12 @@ describe("App desktop scan-to-seal workflow", () => {
               androidVersion: serial === "R9BN3015NQJ" ? "11" : "16",
               apiLevel: serial === "R9BN3015NQJ" ? 30 : 36,
               oemSkin: serial === "R9BN3015NQJ" ? "Samsung One UI" : "ColorOS V16.0.0",
+              oemFamilyDisplay: serial === "R9BN3015NQJ" ? "Samsung One UI" : "OPPO / OnePlus / Realme (ColorOS)",
+              mlStrategyTitle: "Auto-Clear Non-FRP 3rd-Party App Accounts + Enroll",
+              mlConfidencePercent: 96,
+              mlRationale: "Matched via ML similarity (96% OS/OEM match).",
               agentInstalled: true,
-              agentVersion: "2.3.0",
+              agentVersion: "3.0.0",
               deviceOwnerActive: false,
               deviceAdminActive: false,
               accountCount: serial === "R9BN3015NQJ" ? 0 : 7,
@@ -616,7 +662,7 @@ describe("App desktop scan-to-seal workflow", () => {
           if (hostCmd === "GET_CHECKLIST") {
             return hostEnvelope("GET_CHECKLIST", "OK", {
               expectedCount: 1,
-              outcomes: ["PASSED", "FAILED", "NOT_PERFORMED", "UNRESOLVED"],
+              outcomes: ["PASS", "DEFECT_OBSERVED", "NOT_APPLICABLE", "NOT_PERFORMED"],
               checks: [
                 {
                   id: "PHY-001",
@@ -631,7 +677,7 @@ describe("App desktop scan-to-seal workflow", () => {
           }
           if (hostCmd === "RECORD_CHECKLIST") {
             return hostEnvelope("RECORD_CHECKLIST", "OK", {
-              checklistId: "CHK-230",
+              checklistId: "CHK-300",
               recordedAt: "2026-12-16T06:00:00Z",
               attestationReportGenerated: true,
               attestationPdfPath: "C:\\Users\\User\\Downloads\\CYVRA\\CYVRA_004_DEV-6101A913_OPERATOR_ATTESTATION.pdf",
@@ -647,11 +693,37 @@ describe("App desktop scan-to-seal workflow", () => {
 
     render(<App />);
 
-    // 1. Confusing Step 4 ("Device sanitization & universal reset") is no longer rendered in Inspection
+    // 1. Lands on Step 2 (Pre-Check OEM) BEFORE Device Scan, with Operator ID + Verify All Connected (2)
+    expect(await screen.findByText(/OEM Verification & Readiness Pre-Check/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+    const verifyAllBtn = await screen.findByRole("button", { name: /Verify All Connected \(2\)/i }, { timeout: 10_000 });
+    fireEvent.click(verifyAllBtn);
+    expect((await screen.findAllByText(/96%/i, {}, { timeout: 10_000 })).length).toBeGreaterThanOrEqual(1);
+
+    // Verify all 6 top-level navigation tabs carry plain-English hover tooltips (title)
+    const navButtons = [
+      /^1\s*Setup Guide$/i,
+      /^2\s*Pre-Check \(OEM\)/i,
+      /^3\s*Device Scan$/i,
+      /^4\s*Erase & Verify/i,
+      /^5\s*Physical Check/i,
+      /^6\s*Credit Ledger$/i,
+    ];
+    for (const pattern of navButtons) {
+      const btn = screen.getByRole("button", { name: pattern });
+      expect(btn.getAttribute("title")).toBeTruthy();
+    }
+
+    // 2. Step 1: Setup Guide + Self-Learning AI Troubleshooting Copilot
+    fireEvent.click(screen.getByRole("button", { name: /^1\s*Setup Guide$/i }));
+    expect(await screen.findByText(/Universal Android Setup Guide & Self-Learning AI Assistant/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Ask CYVRA AI/i }));
+    expect(await screen.findByText(/OEM USB Security Toggle Required/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+
+    // 3. Step 3: Device Scan — Parallel Scan All (2) & Step 4 removed
+    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
     await screen.findByText("Scan All (2)", {}, { timeout: 10_000 });
     expect(screen.queryByText(/Device sanitization & universal reset/i)).not.toBeInTheDocument();
 
-    // 2. Clicking Parallel "Scan All (2)" triggers concurrent RUN_SCAN for BOTH phones!
     fireEvent.click(screen.getByText("Scan All (2)"));
     await waitFor(
       () => {
@@ -664,9 +736,8 @@ describe("App desktop scan-to-seal workflow", () => {
       { timeout: 10_000 },
     );
 
-    // 3. Dedicated "Sanitization & OEM" top-level page isolates per-device state cleanly:
-    //    CYVRA.02 (OPPO) shows 3 FRP accounts & Action Required; switching to CYVRA.01 (Samsung) shows 0 FRP Accounts (Clean)
-    fireEvent.click(screen.getByRole("button", { name: /Sanitization & OEM/i }));
+    // 4. Step 4: Erase & Verify isolates per-device state cleanly (CYVRA.02 vs CYVRA.01)
+    fireEvent.click(screen.getByRole("button", { name: /^4\s*Erase & Verify/i }));
     expect(
       await screen.findByText(/Sanitization & Multi-OEM Control Center/i, {}, { timeout: 10_000 }),
     ).toBeInTheDocument();
@@ -675,16 +746,15 @@ describe("App desktop scan-to-seal workflow", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/ACTION REQUIRED FROM OPERATOR \(CYVRA\.02\)/i)).toBeInTheDocument();
 
-    // Switch slot chip to CYVRA.01 (Samsung) and verify zero cross-device bleed
     fireEvent.click(screen.getByRole("button", { name: /CYVRA\.01/i }));
     expect(await screen.findByText(/0 FRP Accounts \(Clean\)/i, {}, { timeout: 10_000 })).toBeInTheDocument();
 
-    // 4. Dedicated "Operator Attestation" page shows Optional Workflow + defect note input
-    fireEvent.click(screen.getByRole("button", { name: /Operator Attestation/i }));
+    // 5. Step 5: Physical Check (Optional) — defect note + stamped PDF
+    fireEvent.click(screen.getByRole("button", { name: /^5\s*Physical Check/i }));
     expect(await screen.findByText(/Optional Workflow/i, {}, { timeout: 10_000 })).toBeInTheDocument();
     const noteInput = await screen.findByLabelText("Observation note for PHY-001", {}, { timeout: 10_000 });
     fireEvent.change(noteInput, { target: { value: "Minor hairline scratch on back cover" } });
-    fireEvent.click(screen.getByTitle("Mark PHY-001 as PASSED"));
+    fireEvent.click(screen.getByTitle("Mark PHY-001 as PASS"));
     fireEvent.click(screen.getByLabelText("Record Attestation for CYVRA.01"));
 
     await waitFor(

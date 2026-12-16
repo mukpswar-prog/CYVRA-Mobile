@@ -78,6 +78,13 @@
       "when": 1791441451407,
       "tag": "0010_workspace_licence_requests",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797426000000,
+      "tag": "0011_oem_intelligence",
+      "breakpoints": true
     }
   ]
 }

@@ -1,4 +1,5 @@
 import { useState, useMemo } from "react";
+import { HelpTip } from "../ui/HelpTip";
 import "./OperatorAttestationScreen.css";
 
 export interface AttestationSlotItem {
@@ -180,15 +181,30 @@ export function OperatorAttestationScreen({
       <div className="attestation-head">
         <div>
           <div className="attestation-title-row">
-            <h1 className="page-title">Operator Physical Attestation</h1>
-            <span className="badge badge-optional">Optional Workflow</span>
+            <h1 className="page-title">
+              Operator Physical Attestation
+              <HelpTip
+                label="About Physical Check"
+                heading="Optional Physical Grading & Stamped PDF"
+                explanation="Records physical checks that software cannot see (screen cracks, speaker distortion, battery swelling, charging port looseness). Completely optional — never blocks a device from finishing erasure or Closure PDF."
+              />
+            </h1>
+            <span
+              className="badge badge-optional"
+              title="Optional step: devices still reach Completed and generate Device Closure Reports even if you skip this page."
+              data-tip="Optional workflow — skipping this never blocks Sanitization or Device Closure Reports."
+            >
+              Optional Workflow
+            </span>
             {onBackToInspection && (
               <button
                 type="button"
                 className="btn btn-secondary btn-compact"
                 onClick={onBackToInspection}
+                title="Return to Step 3 (Device Scan) to inspect connected devices."
+                data-tip="Go back to Device Scan (Step 3)."
               >
-                &larr; Back to Inspection
+                &larr; Back to Device Scan
               </button>
             )}
           </div>
@@ -549,6 +565,8 @@ export function OperatorAttestationScreen({
                   disabled={!allAnswered || busy || !declarationAccepted}
                   onClick={() => void handleRecord()}
                   aria-label={busy ? "Recording..." : `Record Attestation for ${currentSlot.label}`}
+                  title="Saves your physical inspection checklist and generates a standalone stamped OPERATOR ATTESTED PDF report with SHA-256 verification."
+                  data-tip="Seals your physical grading and saves a separate stamped OPERATOR ATTESTED PDF report."
                 >
                   {busy
                     ? "Sealing & Generating Stamped PDF..."

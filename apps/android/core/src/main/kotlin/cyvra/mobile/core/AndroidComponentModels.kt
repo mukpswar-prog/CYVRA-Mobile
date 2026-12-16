@@ -12,7 +12,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class AndroidComponentEvidencePayload(
     val schemaVersion: String = SCHEMA_VERSION,
-    val componentVersion: String = "2.3.0",
+    val componentVersion: String = "3.0.0",
     val collectedAt: String = java.time.Instant.now().toString(),
     val source: String = "ANDROID_COMPONENT",
     val deviceLifecycleId: String,

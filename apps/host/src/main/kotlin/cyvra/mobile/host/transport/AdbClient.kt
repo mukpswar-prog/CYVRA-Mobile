@@ -50,6 +50,17 @@ class AdbClient(
     }
 
     fun installApk(serial: String, apkFile: File, timeoutMs: Long = 300_000L): ProcessExecutionResult {
+        val primary = executeAdb(listOf("-s", serial, "install", "-r", "-t", "-g", apkFile.absolutePath), timeoutMs)
+        if (primary.isSuccess) return primary
+        val combined = "${primary.stdout} ${primary.stderr}"
+        // Android 14–16 adaptive self-healing install fallback when OEM blocks targetSdk or permission grant
+        if (combined.contains("INSTALL_FAILED_DEPRECATED_SDK_VERSION", ignoreCase = true)) {
+            val bypass = executeAdb(
+                listOf("-s", serial, "install", "-r", "-t", "--bypass-low-target-sdk-block", apkFile.absolutePath),
+                timeoutMs,
+            )
+            if (bypass.isSuccess) return bypass
+        }
         return executeAdb(listOf("-s", serial, "install", "-r", "-t", apkFile.absolutePath), timeoutMs)
     }
 

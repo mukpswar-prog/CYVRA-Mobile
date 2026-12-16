@@ -31,4 +31,10 @@ export interface Env {
    * `readEntitlementPolicy()` in `entitlementSigner.ts`, option A.
    */
   SANITIZE_EXECUTE?: string;
+  /**
+   * Optional Gemini API key for CYVRA Cloud AI Troubleshooting Copilot
+   * (`POST /v1/intelligence/diagnose`). Strictly Zero-PII; when absent, the
+   * route serves deterministic multi-OEM knowledge-base guidance cleanly.
+   */
+  GEMINI_API_KEY?: string;
 }

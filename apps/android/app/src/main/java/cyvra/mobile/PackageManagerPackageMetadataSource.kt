@@ -89,4 +89,9 @@ class PackageManagerPackageMetadataSource(
     }
 
     override fun deviceApiLevel(): Int = Build.VERSION.SDK_INT
+
+    override fun hasFullPackageVisibility(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            context.checkSelfPermission("android.permission.QUERY_ALL_PACKAGES") ==
+            PackageManager.PERMISSION_GRANTED
 }

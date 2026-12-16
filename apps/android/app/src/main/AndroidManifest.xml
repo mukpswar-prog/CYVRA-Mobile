@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Declared here; requested only when the matching test starts (guideline §8.2). -->
+    <!-- Enterprise workstation sideloaded diagnostic agent: full package visibility
+         eliminates Android 11-16 S1 visibility truncation on OPPO/Samsung/Xiaomi/Vivo. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />

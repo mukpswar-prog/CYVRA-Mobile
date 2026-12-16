@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { HelpTip } from "../ui/HelpTip";
 import "./SanitizationOemScreen.css";
 
 export interface SanitizePrereqData {
@@ -8,6 +9,10 @@ export interface SanitizePrereqData {
   androidVersion: string;
   apiLevel: number;
   oemSkin: string;
+  oemFamily?: string | null;
+  oemFamilyDisplay?: string | null;
+  selinuxMode?: string | null;
+  soc?: string | null;
   agentInstalled: boolean;
   agentVersion: string | null;
   deviceOwnerActive: boolean;
@@ -25,6 +30,29 @@ export interface SanitizePrereqData {
   blockers: string[];
   oemGuidance: string[];
   lastDpmError?: string | null;
+  accountsMenuPath?: string | null;
+  devOptionsMenuPath?: string | null;
+  oemToggleInstruction?: string | null;
+  mlStrategyId?: string | null;
+  mlStrategyTitle?: string | null;
+  mlConfidencePercent?: number | null;
+  mlSource?: string | null;
+  mlRationale?: string | null;
+  mlWipeStrategyId?: string | null;
+  mlWipeStrategyTitle?: string | null;
+  mlWipeConfidencePercent?: number | null;
+}
+
+export interface SanitizationSlotSummary {
+  slotCode: string;
+  serial: string | null;
+  connected: boolean;
+  makeModel: string;
+  opaqueRef: string;
+  prereq: SanitizePrereqData | null;
+  prereqBusy: boolean;
+  prereqNotice: string | null;
+  watcherActive: boolean;
 }
 
 export interface AssistedResetData {
@@ -419,7 +447,14 @@ export function SanitizationOemScreen({
             <div className="san-card">
               <div className="san-card-head">
                 <div>
-                  <h3>1. Multi-OEM Sanitization Readiness ({currentSlot.label})</h3>
+                  <h3>
+                    1. Multi-OEM Sanitization Readiness ({currentSlot.label})
+                    <HelpTip
+                      label="About Multi-OEM Readiness"
+                      heading="Multi-OEM Sanitization Readiness"
+                      explanation="Checks Android OS and manufacturer locks (FRP accounts, OEM Developer switches, cloned users, and Device Owner status) before wiping. You can also clear these ahead of time on Step 2 (Pre-Check)."
+                    />
+                  </h3>
                   <p className="san-card-sub">
                     Verifies Android OS &amp; OEM security gates required for 100% zero-touch silent cryptographic wipe.
                   </p>
@@ -448,7 +483,7 @@ export function SanitizationOemScreen({
                     </strong>
                     <small>
                       {prereq.agentInstalled
-                        ? `Agent v${prereq.agentVersion ?? "2.3.0"} installed`
+                        ? `Agent v${prereq.agentVersion ?? "3.0.0"} installed`
                         : "Sanitization agent not installed"}
                     </small>
                   </div>
@@ -505,7 +540,8 @@ export function SanitizationOemScreen({
                       type="button"
                       className={`btn btn-compact ${liveWatcherOn ? "btn-primary" : "btn-secondary"}`}
                       onClick={() => onToggleLiveWatcher(serial)}
-                      title="Continuously monitors account count every 2.5s and automatically enrolls Device Owner as soon as FRP accounts reach 0"
+                      title="Automatically checks this phone every 2.5 seconds while you sign out Google/OEM accounts, and enrolls Device Owner the instant FRP hits 0."
+                      data-tip="Watches the phone every 2.5s while you remove FRP accounts and auto-enrolls Device Owner at 0."
                     >
                       {liveWatcherOn ? "● Live Auto-Watcher ON (2.5s)" : "Start Live Auto-Watcher"}
                     </button>
@@ -522,6 +558,8 @@ export function SanitizationOemScreen({
                       type="button"
                       className="btn btn-secondary btn-compact"
                       disabled={isBusyForThisDevice}
+                      title="Opens Settings -> Accounts directly on this phone so you can sign out Google or OEM FRP accounts."
+                      data-tip="Opens the Accounts screen right on this connected phone."
                       onClick={() => void onOpenSettings(serial, "ACCOUNTS")}
                     >
                       {prereqBusy === "SETTINGS_ACCOUNTS" ? "Opening..." : "Open Accounts on Phone"}
@@ -530,6 +568,8 @@ export function SanitizationOemScreen({
                       type="button"
                       className="btn btn-secondary btn-compact"
                       disabled={isBusyForThisDevice}
+                      title="Opens Developer Options on this phone so you can enable OEM toggles like ColorOS Disable permission monitoring."
+                      data-tip="Opens Developer Options directly on this phone."
                       onClick={() => void onOpenSettings(serial, "DEVELOPER")}
                     >
                       {prereqBusy === "SETTINGS_DEVELOPER" ? "Opening..." : "Open Developer Options"}
@@ -572,7 +612,14 @@ export function SanitizationOemScreen({
             <div className="san-card">
               <div className="san-card-head">
                 <div>
-                  <h3>2. Zero-Touch Verified Sanitization ({currentSlot.label})</h3>
+                  <h3>
+                    2. Zero-Touch Verified Sanitization ({currentSlot.label})
+                    <HelpTip
+                      label="About Zero-Touch Verified Sanitization"
+                      heading="100% Zero-Touch Silent Erasure"
+                      explanation="Once Google/OEM FRP accounts are signed out, CYVRA automatically clears remaining third-party app accounts, enrolls Device Owner, destroys encryption keys silently via DevicePolicyManager, and watches the reboot."
+                    />
+                  </h3>
                   <p className="san-card-sub">
                     Automatically clears non-FRP 3rd-party app accounts, enrolls Device Owner, and executes hardware-backed cryptographic factory wipe — zero manual phone-screen taps when FRP accounts are cleared.
                   </p>
@@ -582,7 +629,7 @@ export function SanitizationOemScreen({
 
               {!(currentSlot.scanCompleted && currentSlot.appScanCompleted) && (
                 <div className="san-gate-warning">
-                  Complete both <strong>Hardware Scan</strong> and <strong>Application Inventory</strong> for {currentSlot.label} on the Inspection page before executing destructive sanitization.
+                  Complete both <strong>Hardware Scan</strong> and <strong>Application Inventory</strong> for {currentSlot.label} on the Device Scan page before executing destructive sanitization.
                 </div>
               )}
 
@@ -592,6 +639,8 @@ export function SanitizationOemScreen({
                   className="btn btn-danger"
                   disabled={!readyForZeroTouch}
                   aria-label={`Execute Zero-Touch Verified Sanitize for ${currentSlot.label}`}
+                  title="Starts the zero-touch cryptographic wipe on this phone after confirming both scans are done. Preserves session if a prerequisite is still missing."
+                  data-tip="Runs silent cryptographic erasure on this phone (no manual Factory Reset taps when FRP is clear)."
                   onClick={() => void onExecuteZeroTouchSanitize(serial)}
                 >
                   {deviceBusy === "SANITIZE_AUTHORIZE"
@@ -603,6 +652,8 @@ export function SanitizationOemScreen({
                   type="button"
                   className="btn btn-primary btn-compact"
                   disabled={isBusyForThisDevice || Boolean(prereq?.deviceOwnerActive)}
+                  title="Automatically clears remaining 3rd-party app accounts and enrolls the CYVRA agent as Device Owner so silent wipe can execute."
+                  data-tip="Enrolls CYVRA as Device Owner over USB once FRP accounts are 0."
                   onClick={() => void onProvisionDeviceOwner(serial)}
                 >
                   {prereqBusy === "PROVISION_DO"
@@ -632,7 +683,14 @@ export function SanitizationOemScreen({
             <div className="san-card">
               <div className="san-card-head">
                 <div>
-                  <h3>3. Post-Reboot Verification &amp; Device Closure Report ({currentSlot.label})</h3>
+                  <h3>
+                    3. Post-Reboot Verification &amp; Device Closure Report ({currentSlot.label})
+                    <HelpTip
+                      label="About Post-Reboot Verification"
+                      heading="Automated Post-Reboot Verification & Closure PDF"
+                      explanation="Watches the phone reboot after wipe. If USB Debugging stays on, CYVRA reads live post-reset counts automatically; if stock Android resets USB Debugging to OFF at Setup Wizard, you can confirm OOBE in one click to seal the Device Closure PDF."
+                    />
+                  </h3>
                   <p className="san-card-sub">
                     Automatically re-verifies the phone the moment it reconnects after reboot and downloads the signed Device Closure Report PDF.
                   </p>

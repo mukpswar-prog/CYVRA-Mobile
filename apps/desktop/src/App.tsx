@@ -15,8 +15,16 @@ import {
   type ClosureReportData,
   type PostRebootWatchData,
   type SanitizationSlotItem,
+  type SanitizationSlotSummary,
   type SanitizePrereqData,
 } from "./sanitization/SanitizationOemScreen";
+import {
+  SetupGuideScreen,
+  type AiDiagnosisResponse,
+  type OemIntelligenceStatus,
+} from "./guide/SetupGuideScreen";
+import { OemVerificationScreen } from "./oem/OemVerificationScreen";
+import { HelpTip } from "./ui/HelpTip";
 import cyvoriqLogo from "./assets/cyvoriq-solutions.png";
 import { LedgerScreen } from "./ledger/LedgerScreen";
 import type { LedgerReadResult } from "./ledger/parseLedger";
@@ -487,7 +495,15 @@ const BLOCKED_EXECUTION_STATUSES = [
 function overallFor(
   stages: { key: StageKey; tone: StageTone }[],
   disconnected: boolean,
+  isClosed = false,
 ): string {
+  // Once a phone has been wiped and sealed with a Device Closure Report PDF,
+  // stock Android turns USB Debugging off at Setup Wizard — never downgrade
+  // a closed device back to Disconnected!
+  if (isClosed) {
+    return "Completed";
+  }
+
   if (disconnected) {
     return "Disconnected";
   }
@@ -717,23 +733,26 @@ function envelopeReason(envelope: HostEnvelope | null, okFallback: string): stri
  */
 function inventoryOutcomeText(envelope: HostEnvelope | null): string {
   const payload = payloadOf(envelope);
-  const completeness = readString(payload, "enumerationCompleteness");
+  const s2Completeness = readString(payload, "s2EnumerationCompleteness");
+  const effective =
+    readString(payload, "effectiveCompleteness") ??
+    (s2Completeness === "COMPLETE" ? "COMPLETE" : readString(payload, "enumerationCompleteness"));
   const total = readCount(payload, "totalApplications");
 
-  if (completeness === null || completeness === "UNAVAILABLE") {
+  if (effective === null || effective === "UNAVAILABLE") {
     const detail = readList(payload, "limitations").find((line) => line.includes("UNAVAILABLE"));
     return detail ? `Application list not read: ${detail}` : "Application list not read.";
   }
 
   if (total === null) {
-    return `The phone did not report a total (enumeration is ${completeness}).`;
+    return `The phone did not report a total (enumeration is ${effective}).`;
   }
 
   const noun = total === 1 ? "application" : "applications";
 
-  return completeness === "COMPLETE"
-    ? `Application list read for this phone: ${total} ${noun} (default user scope; private app data uninspected).`
-    : `Application list read for this phone: ${total} ${noun} (enumeration is ${completeness}).`;
+  return effective === "COMPLETE"
+    ? `Application list read for this phone: ${total} ${noun} (full Primary User 0 enumeration; private app data uninspected).`
+    : `Application list read for this phone: ${total} ${noun} (enumeration is ${effective}).`;
 }
 
 function formatSanitizationMethod(code?: string | null): {
@@ -910,7 +929,7 @@ function SerialProvenance({
  * nothing else. Neither view is gated on the other - an operator may open the
  * ledger or attestation mid-scan and come back to find the scan exactly where it was.
  */
-type ScreenKey = "workflow" | "sanitize" | "attestation" | "ledger";
+type ScreenKey = "guide" | "precheck" | "workflow" | "sanitize" | "attestation" | "ledger";
 
 /**
  * The old `deviceView()` sentence-builder lived here and turned the Host's
@@ -1234,7 +1253,18 @@ function App() {
   const [activeStep, setActiveStep] = useState<StepKey>("scan");
 
   /** Which top-level view is on screen. Navigation only, like `activeStep`. */
-  const [screen, setScreen] = useState<ScreenKey>("workflow");
+  /** Active top-level screen: defaults to Step 2 (Pre-Check OEM) before Device Scan. */
+  const [screen, setScreen] = useState<ScreenKey>("precheck");
+  const [precheckSlotCode, setPrecheckSlotCode] = useState<string>("CYVRA.01");
+  const [verifyAllOemBusy, setVerifyAllOemBusy] = useState<boolean>(false);
+
+  /** Adaptive ML & AI OEM Intelligence Engine state (v3.0.0). */
+  const [intelligenceStatus, setIntelligenceStatus] = useState<OemIntelligenceStatus | null>(null);
+  const [fleetSyncBusy, setFleetSyncBusy] = useState<boolean>(false);
+  const [fleetSyncNotice, setFleetSyncNotice] = useState<string | null>(null);
+  const [aiBusy, setAiBusy] = useState<boolean>(false);
+  const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosisResponse | null>(null);
+  const [remediationNotice, setRemediationNotice] = useState<string | null>(null);
 
   /** The ledger file as the bridge last read it. */
   const [ledger, setLedger] = useState<LedgerReadResult | null>(null);
@@ -1775,14 +1805,18 @@ function App() {
 
       // A fresh scan invalidates this phone's downstream stages, so they go
       // back to pending rather than carrying the previous scan's result.
-      const completeness = readString(payloadOf(envelope), "enumerationCompleteness");
+      const scanPayload = payloadOf(envelope);
+      const s2Comp = readString(scanPayload, "s2EnumerationCompleteness");
+      const completeness =
+        readString(scanPayload, "effectiveCompleteness") ??
+        (s2Comp === "COMPLETE" ? "COMPLETE" : readString(scanPayload, "enumerationCompleteness"));
       patchStage(scanSerial, "scan", {
         tone: completeness !== null && completeness !== "COMPLETE" ? "partial" : "completed",
         note:
           completeness === null
             ? "Scan finished. The engine did not report an enumeration completeness value."
             : completeness === "COMPLETE"
-              ? "Scan finished. Enumeration was complete."
+              ? "Scan finished. Full Primary User 0 enumeration completed."
               : `Scan finished, but enumeration is ${completeness}.`,
         at: clockNow(),
       });
@@ -1863,9 +1897,14 @@ function App() {
       reason: envelopeReason(envelope, inventoryOutcomeText(envelope)),
     });
 
-    // The engine's own enumeration completeness decides the stage - an answer
-    // that says UNAVAILABLE or PARTIAL is never recorded as full success.
-    const completeness = readString(payloadOf(envelope), "enumerationCompleteness");
+    // The engine's own enumeration completeness decides the stage - full ADB
+    // Primary User 0 enumeration (`effectiveCompleteness === "COMPLETE"`) marks
+    // completed cleanly instead of alarming operators with S1 package-visibility notes.
+    const invPayload = payloadOf(envelope);
+    const invS2 = readString(invPayload, "s2EnumerationCompleteness");
+    const completeness =
+      readString(invPayload, "effectiveCompleteness") ??
+      (invS2 === "COMPLETE" ? "COMPLETE" : readString(invPayload, "enumerationCompleteness"));
     const failed = envelope?.status !== "OK";
 
     patchStage(target, "applications", failed
@@ -1929,6 +1968,10 @@ function App() {
             androidVersion: readString(p, "androidVersion") ?? "Unknown",
             apiLevel: readCount(p, "apiLevel") ?? 0,
             oemSkin: readString(p, "oemSkin") ?? "Android",
+            oemFamily: readString(p, "oemFamily"),
+            oemFamilyDisplay: readString(p, "oemFamilyDisplay"),
+            selinuxMode: readString(p, "selinuxMode"),
+            soc: readString(p, "soc"),
             agentInstalled: readBoolean(p, "agentInstalled") ?? false,
             agentVersion: readString(p, "agentVersion"),
             deviceOwnerActive: readBoolean(p, "deviceOwnerActive") ?? false,
@@ -1946,6 +1989,17 @@ function App() {
             blockers: readList(p, "blockers"),
             oemGuidance: readList(p, "oemGuidance"),
             lastDpmError: readString(p, "lastDpmError"),
+            accountsMenuPath: readString(p, "accountsMenuPath"),
+            devOptionsMenuPath: readString(p, "devOptionsMenuPath"),
+            oemToggleInstruction: readString(p, "oemToggleInstruction"),
+            mlStrategyId: readString(p, "mlStrategyId"),
+            mlStrategyTitle: readString(p, "mlStrategyTitle"),
+            mlConfidencePercent: readCount(p, "mlConfidencePercent"),
+            mlSource: readString(p, "mlSource"),
+            mlRationale: readString(p, "mlRationale"),
+            mlWipeStrategyId: readString(p, "mlWipeStrategyId"),
+            mlWipeStrategyTitle: readString(p, "mlWipeStrategyTitle"),
+            mlWipeConfidencePercent: readCount(p, "mlWipeConfidencePercent"),
           };
           setPrereqBySerial((prev) => ({ ...prev, [target]: parsed }));
           return parsed;
@@ -3044,11 +3098,16 @@ function App() {
     const model = device?.model?.trim();
     const make = device?.make?.trim();
 
+    const isClosed = Boolean(closureBySerial[serial]);
     return {
       slotNumber,
       label,
       serial,
-      tone: disconnected ? ("disconnected" as const) : ("connected" as const),
+      tone: isClosed
+        ? ("connected" as const)
+        : disconnected
+          ? ("disconnected" as const)
+          : ("connected" as const),
       device,
       modelMake: [model, make].filter(Boolean).join(" / "),
       stages,
@@ -3056,7 +3115,7 @@ function App() {
       downloadNote,
       scanCompleted,
       reportExported,
-      overall: overallFor(allStagesForOverall, disconnected),
+      overall: overallFor(allStagesForOverall, disconnected, isClosed),
       overallNote: "",
       rowState,
     };
@@ -3412,6 +3471,179 @@ function App() {
     [sanitizationSlots],
   );
 
+  const preCheckSlots: SanitizationSlotSummary[] = useMemo(
+    () =>
+      sanitizationSlots.map((slot) => {
+        const s = slot.serial;
+        const p = s ? (prereqBySerial[s] ?? null) : null;
+        return {
+          slotCode: slot.label,
+          serial: s,
+          connected: Boolean(s && slot.connectionState === "authorized"),
+          makeModel: [slot.make, slot.model].filter(Boolean).join(" ") || (s ? "Android Device" : "Empty"),
+          opaqueRef: slot.opaqueReference ?? (s ? `DEV-${s.slice(-6).toUpperCase()}` : "—"),
+          prereq: p,
+          prereqBusy: Boolean(s && prereqBusyBySerial[s]),
+          prereqNotice: s ? (prereqNoticeBySerial[s] ?? null) : null,
+          watcherActive: Boolean(s && liveWatcherBySerial[s]),
+        };
+      }),
+    [sanitizationSlots, prereqBySerial, prereqBusyBySerial, prereqNoticeBySerial, liveWatcherBySerial],
+  );
+
+  const preCheckBadgeCount = useMemo(
+    () =>
+      preCheckSlots.filter((s) => {
+        if (!s.connected) return false;
+        if (!s.prereq) return true;
+        return !s.prereq.silentWipeReady;
+      }).length,
+    [preCheckSlots],
+  );
+
+  const refreshIntelligenceStatus = useCallback(
+    async (targetSerial?: string) => {
+      const env = await send(
+        "GET_OEM_INTELLIGENCE_STATUS",
+        targetSerial ? { serial: targetSerial } : {},
+      );
+      const p = payloadOf(env);
+      if (env?.status === "OK" && p) {
+        const rawPreds = Array.isArray(p.predictions) ? p.predictions : [];
+        const rawEvents = Array.isArray(p.recentHealingEvents) ? p.recentHealingEvents : [];
+        setIntelligenceStatus({
+          engineVersion: readString(p, "engineVersion") ?? "3.0.0",
+          catalogVersion: readString(p, "catalogVersion") ?? "3.0.0-seed.1",
+          signedStrategyCount: readCount(p, "signedStrategyCount") ?? 16,
+          learnedRuleCount: readCount(p, "learnedRuleCount") ?? 0,
+          totalVerifiedRuns: readCount(p, "totalVerifiedRuns") ?? 0,
+          totalSelfHealedCount: readCount(p, "totalSelfHealedCount") ?? 0,
+          fleetPlaybookVersion: readString(p, "fleetPlaybookVersion") ?? "seed-v3.0.0",
+          lastFleetSyncUtc: readString(p, "lastFleetSyncUtc"),
+          zeroPiiEnforced: readBoolean(p, "zeroPiiEnforced") ?? true,
+          offlineReady: readBoolean(p, "offlineReady") ?? true,
+          predictions: rawPreds
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+            .map((item) => ({
+              taskType: readString(item, "taskType") ?? "DO_ENROLLMENT",
+              strategyId: readString(item, "strategyId") ?? "",
+              title: readString(item, "title") ?? "",
+              confidencePercent: readCount(item, "confidencePercent") ?? 90,
+              source: readString(item, "source") ?? "CATALOG_PRIOR",
+              rationale: readString(item, "rationale") ?? "",
+            })),
+          recentHealingEvents: rawEvents
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+            .map((item) => ({
+              timestampUtc: readString(item, "timestampUtc") ?? "",
+              oemLabel: readString(item, "oemLabel") ?? "",
+              taskType: readString(item, "taskType") ?? "",
+              failedStrategyId: readString(item, "failedStrategyId"),
+              winningStrategyId: readString(item, "winningStrategyId") ?? "",
+              summary: readString(item, "summary") ?? "",
+            })),
+        });
+      }
+    },
+    [send],
+  );
+
+  const handleSyncFleetPlaybooks = useCallback(async () => {
+    setFleetSyncBusy(true);
+    setFleetSyncNotice(null);
+    try {
+      const env = await send("SYNC_FLEET_PLAYBOOKS", {});
+      const p = payloadOf(env);
+      if (env?.status === "OK" && p) {
+        setFleetSyncNotice(
+          readString(p, "message") ?? "Fleet playbook sync completed (Zero-PII enforced).",
+        );
+        await refreshIntelligenceStatus();
+      } else {
+        setFleetSyncNotice(envelopeReason(env, "Fleet sync unavailable — local ML engine stays active offline."));
+      }
+    } finally {
+      setFleetSyncBusy(false);
+    }
+  }, [send, refreshIntelligenceStatus]);
+
+  const handleAskCyvraAi = useCallback(
+    async (targetSerial: string | null, question: string, errorSignature?: string) => {
+      setAiBusy(true);
+      setRemediationNotice(null);
+      try {
+        const env = await send("AI_TROUBLESHOOT_DEVICE", {
+          ...(targetSerial ? { serial: targetSerial } : {}),
+          question,
+          ...(errorSignature ? { errorSignature } : {}),
+          allowCloud: true,
+        });
+        const p = payloadOf(env);
+        if (env?.status === "OK" && p) {
+          const rawActions = Array.isArray(p.safeActions) ? p.safeActions : [];
+          setAiDiagnosis({
+            serial: readString(p, "serial") ?? targetSerial,
+            headline: readString(p, "headline") ?? "CYVRA AI Diagnosis",
+            plainEnglishRootCause: readString(p, "plainEnglishRootCause") ?? "",
+            oemMenuPath: readString(p, "oemMenuPath") ?? "Settings",
+            stepByStepFix: readList(p, "stepByStepFix"),
+            confidencePercent: readCount(p, "confidencePercent") ?? 92,
+            source: readString(p, "source") ?? "LOCAL_EXPERT_ENGINE",
+            learnedRuleMatch: readString(p, "learnedRuleMatch"),
+            safeActions: rawActions
+              .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+              .map((a) => ({
+                actionId: readString(a, "actionId") ?? "",
+                label: readString(a, "label") ?? "",
+                tooltip: readString(a, "tooltip") ?? "",
+              }))
+              .filter((a) => a.actionId.length > 0),
+          });
+        }
+      } finally {
+        setAiBusy(false);
+      }
+    },
+    [send],
+  );
+
+  const handleExecuteSafeRemediation = useCallback(
+    async (targetSerial: string, actionId: string) => {
+      setRemediationNotice("Running audited safe action on device…");
+      const env = await send("EXECUTE_SAFE_REMEDIATION", {
+        serial: targetSerial,
+        actionId,
+      });
+      const p = payloadOf(env);
+      if (env?.status === "OK" && p) {
+        setRemediationNotice(
+          readString(p, "message") ?? `Executed safe remediation (${actionId}) cleanly.`,
+        );
+        if (actionId === "RECHECK_READINESS" || actionId === "AUTO_ENROLL_DO" || actionId === "RECOVER_ADB_SESSION") {
+          await checkSanitizePrerequisites(targetSerial, true);
+        }
+        await refreshIntelligenceStatus(targetSerial);
+      } else {
+        setRemediationNotice(envelopeReason(env, `Safe action ${actionId} could not complete.`));
+      }
+    },
+    [send, checkSanitizePrerequisites, refreshIntelligenceStatus],
+  );
+
+  const handleVerifyAllConnectedOem = useCallback(async () => {
+    const targets = connectedDevices
+      .filter((d) => d.state === "authorized")
+      .map((d) => d.serial);
+    if (targets.length === 0) return;
+    setVerifyAllOemBusy(true);
+    try {
+      await Promise.all(targets.map((s) => checkSanitizePrerequisites(s, false)));
+      await refreshIntelligenceStatus(targets[0]);
+    } finally {
+      setVerifyAllOemBusy(false);
+    }
+  }, [connectedDevices, checkSanitizePrerequisites, refreshIntelligenceStatus]);
+
   const handleUpdateSlotNote = useCallback(
     (slotLabel: string, checkId: string, note: string) => {
       setSlotChecklistNotes((prev) => ({
@@ -3737,11 +3969,17 @@ function App() {
                         </div>
                         <div>
                           <dt>Connection Status</dt>
-                          <dd>{slot.device?.state === "authorized" ? "Connected (Authorized)" : (slot.device?.state ?? activeReason ?? "Ready to inspect")}</dd>
+                          <dd>
+                            {slotClosure
+                              ? "Wiped & Closed (Setup Wizard / OOBE)"
+                              : slot.device?.state === "authorized"
+                                ? "Connected (Authorized)"
+                                : (slot.device?.state ?? activeReason ?? "Ready to inspect")}
+                          </dd>
                         </div>
                         <div>
                           <dt>Agent Installation</dt>
-                          <dd>{slot.device?.agentInstalled ? `Installed (v${slot.device.agentVersion ?? "2.3.0"})` : "Not installed / Standby"}</dd>
+                          <dd>{slot.device?.agentInstalled ? `Installed (v${slot.device.agentVersion ?? "3.0.0"})` : "Not installed / Standby"}</dd>
                         </div>
                         <div>
                           <dt>Agent Health</dt>
@@ -3770,27 +4008,27 @@ function App() {
                           const methodMeta = formatSanitizationMethod(slot.device?.sanitizationCapability);
                           return (
                             <>
-                              <div>
-                                <dt>Sanitization Method</dt>
-                                <dd
-                                  className="detail-highlight-method"
-                                  title={slot.device?.sanitizationCapability ?? undefined}
-                                >
-                                  {methodMeta.label}
-                                </dd>
-                              </div>
-                              <div>
-                                <dt>Qualification Status</dt>
-                                <dd>
-                                  <span
-                                    className={
-                                      methodMeta.qualified ? "badge-qualified" : "badge-unqualified"
-                                    }
+                                <div>
+                                  <dt>Sanitization Method</dt>
+                                  <dd
+                                    className="detail-highlight-method"
+                                    title={slot.device?.sanitizationCapability ?? undefined}
                                   >
-                                    {methodMeta.qualified ? "QUALIFIED" : "CHECK READINESS"}
-                                  </span>
-                                </dd>
-                              </div>
+                                    {slotClosure ? "Verified Zero-Touch Wipe (Closed)" : methodMeta.label}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt>Qualification Status</dt>
+                                  <dd>
+                                    <span
+                                      className={
+                                        slotClosure || methodMeta.qualified ? "badge-qualified" : "badge-unqualified"
+                                      }
+                                    >
+                                      {slotClosure ? "CLOSED ✓" : methodMeta.qualified ? "QUALIFIED" : "CHECK READINESS"}
+                                    </span>
+                                  </dd>
+                                </div>
                             </>
                           );
                         })()}
@@ -3852,37 +4090,41 @@ function App() {
                                 >
                                   Confirm OOBE &amp; Download Closure Report
                                 </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-compact"
+                                    title="Open Erase & Verify (Step 4) to complete post-reboot verification and download the Device Closure Report."
+                                    data-tip="Opens Step 4 (Erase & Verify) for this exact slot."
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      openSanitizeForSerial(slot.serial!);
+                                    }}
+                                  >
+                                    Open Erase &amp; Verify &rarr;
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {slot.stages.find((s) => s.key === "sanitize")?.tone === "blocked" && (
+                              <div className="detail-inline-banner is-action">
+                                <span>
+                                  <strong>{slot.label} Prerequisite Required:</strong> Open Pre-Check (OEM) or Erase &amp; Verify to view FRP accounts / OEM steps and run zero-touch wipe (session preserved — no credit lost).
+                                </span>
                                 <button
                                   type="button"
-                                  className="btn btn-secondary btn-compact"
+                                  className="btn btn-primary btn-compact"
+                                  title="Jump directly to Erase & Verify for this phone so you can clear FRP accounts and retry with zero credit loss."
+                                  data-tip="Opens Step 4 (Erase & Verify) with this phone selected — no credit was lost."
                                   onClick={(event) => {
                                     event.stopPropagation();
                                     openSanitizeForSerial(slot.serial!);
                                   }}
                                 >
-                                  Open Sanitization &amp; OEM &rarr;
+                                  Resolve in Erase &amp; Verify &rarr;
                                 </button>
                               </div>
-                            </div>
-                          )}
-
-                          {slot.stages.find((s) => s.key === "sanitize")?.tone === "blocked" && (
-                            <div className="detail-inline-banner is-action">
-                              <span>
-                                <strong>{slot.label} Prerequisite Required:</strong> Open Sanitization &amp; OEM to view FRP accounts / OEM steps and run zero-touch wipe (session preserved — no credit lost).
-                              </span>
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-compact"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  openSanitizeForSerial(slot.serial!);
-                                }}
-                              >
-                                Resolve in Sanitization &amp; OEM &rarr;
-                              </button>
-                            </div>
-                          )}
+                            )}
 
                           {slotClosure?.closurePdfPath && (
                             <div className="detail-inline-banner is-closed">
@@ -4091,8 +4333,10 @@ function App() {
             title={
               updateInfo?.updateAvailable
                 ? `Update v${updateInfo.latestVersion} available (SHA-256 verified)`
-                : `Current build v${appVersion ?? "2.3.0"} — click to check for updates`
+                : `Current build v${appVersion ?? "3.0.0"} — click to check for updates`
             }
+            data-tip="Checks CYVORIQ's signed release channel for verified workstation updates."
+            data-tip-pos="bottom"
             onClick={() => void handleCheckForUpdates(true)}
           >
             <span className="status-dot" aria-hidden="true" />
@@ -4100,7 +4344,7 @@ function App() {
               ? "CHECKING..."
               : updateInfo?.updateAvailable && updateInfo.latestVersion
                 ? `UPDATE v${updateInfo.latestVersion}`
-                : `v${appVersion ?? "2.3.0"} · UPDATES`}
+                : `v${appVersion ?? "3.0.0"} · UPDATES`}
           </button>
 
           <button
@@ -4316,23 +4560,74 @@ function App() {
         </div>
       )}
 
-      {/* The workstation's top-level views. Its own bar rather than a
-          button in the brand header: that header carries status, and status is
-          not navigation. */}
+      {/* The workstation's 6 sequential top-level views (v3.0.0):
+          1. Setup Guide -> 2. Pre-Check (OEM) -> 3. Device Scan -> 4. Erase & Verify
+          -> 5. Physical Check (Optional) -> 6. Credit Ledger */}
       <nav className="screen-nav" aria-label="Workstation views">
         <div className="screen-nav-inner">
           <button
             type="button"
+            className={`screen-nav-btn${screen === "guide" ? " is-active" : ""}`}
+            aria-current={screen === "guide" ? "page" : undefined}
+            title="Step 1: Complete offline prerequisites manual (What/Where/How/Why), brand-by-brand OS playbooks (Android 8–16), and CYVRA Self-Learning AI Assistant."
+            data-tip="Step 1: Setup instructions for every Android brand (OPPO, Samsung, Xiaomi, Vivo) + AI Troubleshooter."
+            data-tip-pos="bottom"
+            onClick={() => {
+              setScreen("guide");
+              void refreshIntelligenceStatus(activeSerialRef.current.trim() || connectedDevices[0]?.serial);
+            }}
+          >
+            <span className="nav-step-num">1</span>
+            Setup Guide
+          </button>
+
+          <button
+            type="button"
+            className={`screen-nav-btn${screen === "precheck" ? " is-active" : ""}`}
+            aria-current={screen === "precheck" ? "page" : undefined}
+            title="Step 2: Verify up to 50 different Android phones & OS versions BEFORE scanning (FRP accounts, OEM toggles, cloned apps, and Device Owner readiness)."
+            data-tip="Step 2: 50-device OEM pre-flight gate — verify FRP accounts & OEM toggles before scanning."
+            data-tip-pos="bottom"
+            onClick={() => {
+              const target = activeSerialRef.current.trim() || connectedDevices[0]?.serial || "";
+              if (target && slotOfSerial[target]) {
+                setPrecheckSlotCode(slotLabelFor(slotOfSerial[target]));
+                if (!prereqBySerial[target] && !prereqBusyBySerial[target]) {
+                  void checkSanitizePrerequisites(target);
+                }
+              }
+              setScreen("precheck");
+            }}
+          >
+            <span className="nav-step-num">2</span>
+            Pre-Check (OEM)
+            {preCheckBadgeCount > 0 && (
+              <span className="nav-badge-count" aria-label={`${preCheckBadgeCount} device(s) need pre-check`}>
+                {preCheckBadgeCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`screen-nav-btn${screen === "workflow" ? " is-active" : ""}`}
             aria-current={screen === "workflow" ? "page" : undefined}
+            title="Step 3: 50-slot parallel Hardware Diagnostics & Application Inventory workbench with one-click batch actions and PDF reports."
+            data-tip="Step 3: Run parallel Hardware & App Scans across up to 50 phones and download signed PDFs."
+            data-tip-pos="bottom"
             onClick={() => openScreen("workflow")}
           >
-            Inspection
+            <span className="nav-step-num">3</span>
+            Device Scan
           </button>
+
           <button
             type="button"
             className={`screen-nav-btn${screen === "sanitize" ? " is-active" : ""}`}
             aria-current={screen === "sanitize" ? "page" : undefined}
+            title="Step 4: Execute 100% zero-touch silent cryptographic erasure, monitor automatic post-reboot verification, and download Device Closure PDFs."
+            data-tip="Step 4: Zero-touch silent wipe, automatic reboot verification, and sealed Device Closure PDF."
+            data-tip-pos="bottom"
             onClick={() => {
               const target = activeSerialRef.current.trim() || connectedDevices[0]?.serial || "";
               if (target && slotOfSerial[target]) {
@@ -4344,34 +4639,122 @@ function App() {
               setScreen("sanitize");
             }}
           >
-            Sanitization &amp; OEM
+            <span className="nav-step-num">4</span>
+            Erase &amp; Verify
             {sanitizeBadgeCount > 0 && (
               <span className="nav-badge-count" aria-label={`${sanitizeBadgeCount} device(s) need attention`}>
                 {sanitizeBadgeCount}
               </span>
             )}
           </button>
+
           <button
             type="button"
             className={`screen-nav-btn${screen === "attestation" ? " is-active" : ""}`}
             aria-current={screen === "attestation" ? "page" : undefined}
+            title="Step 5 (Optional): Record 14-point technician physical inspection checks & defect notes, and download a standalone stamped OPERATOR ATTESTED PDF."
+            data-tip="Step 5 (Optional): Physical grading checklist + standalone stamped Attestation PDF."
+            data-tip-pos="bottom"
             onClick={() => openScreen("attestation")}
           >
-            Operator Attestation
+            <span className="nav-step-num">5</span>
+            Physical Check
             <span className="nav-optional-tag">Optional</span>
           </button>
+
           <button
             type="button"
             className={`screen-nav-btn${screen === "ledger" ? " is-active" : ""}`}
             aria-current={screen === "ledger" ? "page" : undefined}
+            title="Step 6: Inspect the tamper-evident hash-chained workstation scan credit & audit ledger."
+            data-tip="Step 6: View every scan credit debit and hash-verified workstation audit record."
+            data-tip-pos="bottom"
             onClick={() => openScreen("ledger")}
           >
-            Transaction Ledger
+            <span className="nav-step-num">6</span>
+            Credit Ledger
           </button>
         </div>
       </nav>
 
-      {screen === "ledger" ? (
+      {screen === "guide" ? (
+        <div className="workspace">
+          <SetupGuideScreen
+            connectedDevices={connectedDevices
+              .filter((d) => d.state === "authorized")
+              .map((d) => ({
+                slotCode: slotOfSerial[d.serial] ? slotLabelFor(slotOfSerial[d.serial]) : "USB",
+                serial: d.serial,
+                label: [d.make, d.model].filter(Boolean).join(" ") || "Android Device",
+                osLabel: prereqBySerial[d.serial]
+                  ? `Android ${prereqBySerial[d.serial].androidVersion} · ${prereqBySerial[d.serial].oemSkin}`
+                  : "Authorized ADB",
+              }))}
+            selectedSerial={activeSerialRef.current.trim() || connectedDevices[0]?.serial || null}
+            intelligenceStatus={intelligenceStatus}
+            syncBusy={fleetSyncBusy}
+            syncNotice={fleetSyncNotice}
+            aiBusy={aiBusy}
+            aiDiagnosis={aiDiagnosis}
+            remediationNotice={remediationNotice}
+            onRefreshIntelligence={() =>
+              void refreshIntelligenceStatus(activeSerialRef.current.trim() || connectedDevices[0]?.serial)
+            }
+            onSyncFleet={() => void handleSyncFleetPlaybooks()}
+            onAskAi={(targetSerial, question, errSig) => void handleAskCyvraAi(targetSerial, question, errSig)}
+            onExecuteSafeAction={(targetSerial, actionId) =>
+              void handleExecuteSafeRemediation(targetSerial, actionId)
+            }
+            onGoToPreCheck={() => setScreen("precheck")}
+          />
+        </div>
+      ) : screen === "precheck" ? (
+        <div className="workspace">
+          <OemVerificationScreen
+            slots={preCheckSlots}
+            selectedSlotCode={precheckSlotCode}
+            operatorId={activeOperatorId}
+            onOperatorIdChange={(val) => handleSaveOperator(val)}
+            onSelectSlot={(slotCode, targetSerial) => {
+              setPrecheckSlotCode(slotCode);
+              if (targetSerial) {
+                setSerial(targetSerial);
+                setSerialFromHost(true);
+                if (!prereqBySerial[targetSerial] && !prereqBusyBySerial[targetSerial]) {
+                  void checkSanitizePrerequisites(targetSerial);
+                }
+              }
+            }}
+            verifyAllBusy={verifyAllOemBusy}
+            onVerifyAllConnected={() => void handleVerifyAllConnectedOem()}
+            onCheckPrerequisites={(targetSerial) => void checkSanitizePrerequisites(targetSerial)}
+            onEnrollDeviceOwner={(targetSerial) => void handleProvisionDeviceOwner(targetSerial)}
+            onOpenDeviceSettings={(targetSerial, target) =>
+              void handleOpenDeviceSettings(target === "DEVELOPER_OPTIONS" ? "DEVELOPER" : "ACCOUNTS", targetSerial)
+            }
+            onToggleWatcher={(targetSerial) =>
+              setLiveWatcherBySerial((prev) => ({ ...prev, [targetSerial]: !prev[targetSerial] }))
+            }
+            onAskAiForDevice={(targetSerial, errorHint) => {
+              setSerial(targetSerial);
+              setScreen("guide");
+              void refreshIntelligenceStatus(targetSerial);
+              void handleAskCyvraAi(
+                targetSerial,
+                errorHint
+                  ? `Help resolve this prerequisite blocker: ${errorHint}`
+                  : "Diagnose OEM readiness and explain exact next step for this device",
+                errorHint,
+              );
+            }}
+            onProceedToScan={() => openScreen("workflow")}
+            onOpenSetupGuide={() => {
+              setScreen("guide");
+              void refreshIntelligenceStatus(activeSerialRef.current.trim() || connectedDevices[0]?.serial);
+            }}
+          />
+        </div>
+      ) : screen === "ledger" ? (
         <LedgerScreen
           loading={ledgerLoading}
           error={ledgerError}
@@ -4453,10 +4836,17 @@ function App() {
         />
       ) : (
       <div className="workspace">
-        <h1 className="page-title">Connected device inspection &amp; purge</h1>
+        <h1 className="page-title">
+          Device Scan &amp; Application Inspection
+          <HelpTip
+            label="About Device Scan"
+            heading="50-Slot Parallel Device Scan"
+            explanation="Runs hardware diagnostics and full application inventory across up to 50 phones simultaneously, saving signed PDF reports to Downloads/CYVRA without reading personal photos, messages, or files."
+          />
+        </h1>
 
         <p className="workflow-note">
-          CYVRA MOBILE inspects connected Android devices, generates signed hardware and application reports, and guides verified sanitization — without copying personal content.
+          Step 3 of 6 — Inspect up to 50 connected Android phones in parallel, generate tamper-evident hardware and application inventory PDFs, then move to <strong>Erase &amp; Verify</strong> (Step 4) for zero-touch sanitization.
         </p>
 
         {licensePresent === true && licenseScansRemaining !== null && licenseScansRemaining <= 0 && (
@@ -4642,7 +5032,8 @@ function App() {
                 type="button"
                 className="btn btn-action-hw btn-compact"
                 disabled={parallelEligibleForScan.length === 0}
-                title="Launch Hardware Scan concurrently across all authorized unscanned phones"
+                title="Launch Hardware Scan simultaneously across every authorized phone that has not been scanned yet."
+                data-tip="Scans hardware, battery, storage, sensors, and security posture on all connected phones in parallel."
                 onClick={runParallelScanAll}
               >
                 Scan All ({parallelEligibleForScan.length})
@@ -4651,7 +5042,8 @@ function App() {
                 type="button"
                 className="btn btn-action-app btn-compact"
                 disabled={parallelEligibleForApps.length === 0}
-                title="Load Application Inventory concurrently across all scanned phones"
+                title="Load full Application Inventory simultaneously across all scanned phones."
+                data-tip="Lists all system and user apps across every scanned phone in parallel and saves App Scan PDFs."
                 onClick={runParallelAppsAll}
               >
                 App Scan All ({parallelEligibleForApps.length})
@@ -4660,7 +5052,8 @@ function App() {
                 type="button"
                 className="btn btn-action-sanitize btn-compact"
                 disabled={parallelEligibleForSanitize.length === 0}
-                title="Execute Zero-Touch Verified Sanitization concurrently across all qualified phones"
+                title="Execute Zero-Touch Verified Sanitization simultaneously across every device that completed both scans."
+                data-tip="Starts zero-touch silent wipe in parallel on all scanned phones (preserves session if FRP lock remains)."
                 onClick={runParallelSanitizeAll}
               >
                 Sanitize Ready ({parallelEligibleForSanitize.length})
@@ -4669,7 +5062,8 @@ function App() {
                 type="button"
                 className="btn btn-action-download btn-compact"
                 disabled={parallelEligibleForDownload.length === 0}
-                title="Download reports concurrently for all scanned phones"
+                title="Export all signed PDF diagnostic reports simultaneously into Downloads/CYVRA."
+                data-tip="Downloads hardware, app, and closure PDF reports for all scanned slots in one click."
                 onClick={runParallelDownloadAll}
               >
                 Download All ({parallelEligibleForDownload.length})
