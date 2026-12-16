@@ -1,6 +1,6 @@
 [package]
 name = "cyvra-mobile-desktop"
-version = "2.2.3"
+version = "2.3.0"
 description = "CYVRA Mobile Windows Desktop Workstation"
 authors = ["CYVORIQ Solutions Pvt Ltd"]
 edition = "2021"

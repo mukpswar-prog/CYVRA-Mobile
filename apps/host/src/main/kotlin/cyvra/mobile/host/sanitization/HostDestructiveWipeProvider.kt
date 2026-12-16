@@ -52,6 +52,17 @@ data class WipeOutcome(
     val reason: String?,
 )
 
+data class AccountInspectionSummary(
+    val totalCount: Int,
+    val frpCount: Int,
+    val thirdPartyCount: Int,
+    val allProviders: List<String>,
+    val frpProviders: List<String>,
+    val thirdPartyProviders: List<String>,
+    val thirdPartyRawTypes: List<String>,
+    val dumpAnswered: Boolean,
+)
+
 /**
  * Multi-OEM live readiness snapshot for sanitization across Android 8–16
  * (Samsung One UI, OPPO/OnePlus/Realme ColorOS, Xiaomi HyperOS/MIUI, Vivo FuntouchOS, Pixel, Motorola).
@@ -70,12 +81,17 @@ data class SanitizationPrerequisites(
     val deviceAdminActive: Boolean,
     val accountCount: Int,
     val accountProviders: List<String>,
+    val frpAccountCount: Int = accountCount,
+    val frpAccountProviders: List<String> = emptyList(),
+    val thirdPartyAccountCount: Int = 0,
+    val thirdPartyAccountProviders: List<String> = emptyList(),
     val secondaryUserCount: Int,
     val canAutoProvisionDeviceOwner: Boolean,
     val silentWipeReady: Boolean,
     val assistedResetAvailable: Boolean,
     val blockers: List<String>,
     val oemGuidance: List<String>,
+    val lastDpmError: String? = null,
 )
 
 /**
@@ -168,41 +184,64 @@ class HostDestructiveWipeProvider(
                 "The device-owner state could not be read, so eligibility was never established. No destructive step was attempted."
         }
 
-        // If Device Owner is absent, opportunistically auto-enroll ONLY when the device
-        // explicitly reports 0 accounts and 0 secondary users (clean bench preparation).
+        // If Device Owner is absent, opportunistically auto-enroll whenever 0 FRP accounts
+        // and 0 secondary users exist. On Samsung Android 11+, `dumpsys account` omits
+        // "Accounts: 0" when empty — so we check parsed Account{} entries with a verified
+        // `UserInfo{` dump instead of requiring the literal "Accounts: 0" string.
+        // If only non-FRP 3rd-party app accounts remain (e.g. Telegram, WPS, Zepto) after
+        // explicit destructive authorization, clear those user-installed apps first so
+        // Device Owner enrollment succeeds hands-free.
+        var lastDpmError: String? = null
         if (!owner) {
-            val accDump = adbClient.runShell(serial, "dumpsys account")
-            val explicitZeroAccounts = accDump.isSuccess &&
-                Regex("Accounts:\\s*0\\b").containsMatchIn(accDump.stdout)
+            var accDump = adbClient.runShell(serial, "dumpsys account")
+            var accSummary = if (accDump.isSuccess) parseAccountSummary(accDump.stdout) else null
             val secondaryUsers = countSecondaryUsers()
-            if (explicitZeroAccounts && secondaryUsers == 0) {
-                val dpmTry = adbClient.runShell(
-                    serial,
-                    "dpm set-device-owner com.cyvra.sanitization/.SanitizationAdmin",
-                )
-                if (dpmTry.isSuccess) {
-                    owner = deviceOwnerPresent() == true
+            if (accSummary != null && accSummary.dumpAnswered && secondaryUsers == 0) {
+                if (accSummary.frpCount == 0 && accSummary.thirdPartyCount > 0) {
+                    clearNonFrpThirdPartyAccounts(accSummary.thirdPartyRawTypes)
+                    accDump = adbClient.runShell(serial, "dumpsys account")
+                    accSummary = if (accDump.isSuccess) parseAccountSummary(accDump.stdout) else null
+                }
+                if (accSummary != null && accSummary.dumpAnswered && accSummary.totalCount == 0) {
+                    val dpmTry = adbClient.runShell(
+                        serial,
+                        "dpm set-device-owner com.cyvra.sanitization/.SanitizationAdmin",
+                    )
+                    if (dpmTry.isSuccess) {
+                        owner = deviceOwnerPresent() == true
+                    } else {
+                        lastDpmError = dpmTry.stderr.ifBlank { dpmTry.stdout }.trim().ifEmpty {
+                            "exit ${dpmTry.exitCode}"
+                        }
+                    }
                 }
             }
         }
 
         if (!owner) {
-            val prereq = runCatching { inspectPrerequisites() }.getOrNull()
+            val prereq = runCatching { inspectPrerequisites(lastDpmError) }.getOrNull()
             val detail = buildString {
                 append("Refused: the CYVRA sanitization agent is installed but is not the device owner on this device, ")
-                append("so Android OS blocks silent DevicePolicyManager.wipeData(0).")
+                append("so Android OS blocks silent DevicePolicyManager wipe.")
                 if (prereq != null) {
-                    if (prereq.accountCount > 0) {
+                    if (prereq.frpAccountCount > 0) {
+                        append(" Found ${prereq.accountCount} active account(s) including ${prereq.frpAccountCount} FRP-protected account(s) (${prereq.frpAccountProviders.joinToString(", ")}).")
+                    } else if (prereq.accountCount > 0) {
                         append(" Found ${prereq.accountCount} active account(s) (${prereq.accountProviders.joinToString(", ")}).")
                     }
                     if (prereq.secondaryUserCount > 0) {
                         append(" Found ${prereq.secondaryUserCount} secondary/cloned user profile(s).")
                     }
+                    if (!lastDpmError.isNullOrBlank()) {
+                        append(" Android DPM detail: $lastDpmError.")
+                    }
                     if (prereq.oemGuidance.isNotEmpty()) {
                         append(" ${prereq.oemGuidance.first()}")
                     }
+                } else if (!lastDpmError.isNullOrBlank()) {
+                    append(" Android DPM detail: $lastDpmError.")
                 }
-                append(" Enroll Device Owner after clearing prerequisites, or use Universal Assisted Platform Reset.")
+                append(" Resolve the prerequisite in Sanitization & OEM, or use Emergency OEM Fallback.")
             }
             return WipeEligibility.NOT_ELIGIBLE to detail
         }
@@ -380,7 +419,7 @@ class HostDestructiveWipeProvider(
      * Multi-App user 999 or Work Profiles), Device Owner status, and brand-specific Developer Option
      * locks across OPPO/OnePlus/Realme, Xiaomi/Redmi/POCO, Vivo/iQOO, Samsung, Google, and Motorola.
      */
-    fun inspectPrerequisites(): SanitizationPrerequisites {
+    fun inspectPrerequisites(lastDpmError: String? = null): SanitizationPrerequisites {
         val manufacturer = adbClient.runShell(serial, "getprop ro.product.manufacturer").stdout.trim().ifEmpty { "Unknown" }
         val model = adbClient.runShell(serial, "getprop ro.product.model").stdout.trim().ifEmpty { "Unknown" }
         val androidVersion = adbClient.runShell(serial, "getprop ro.build.version.release").stdout.trim().ifEmpty { "Unknown" }
@@ -392,7 +431,9 @@ class HostDestructiveWipeProvider(
         val ownerActive = deviceOwnerPresent() == true
         val adminActive = deviceAdminPresent() == true
 
-        val (accountCount, accountProviders) = inspectAccounts()
+        val accSummary = inspectAccountsDetailed()
+        val accountCount = accSummary.totalCount
+        val accountProviders = accSummary.allProviders
         val secondaryUserCount = countSecondaryUsers()
 
         val blockers = mutableListOf<String>()
@@ -400,16 +441,30 @@ class HostDestructiveWipeProvider(
             blockers.add("CYVRA Sanitization Agent ($AGENT_PACKAGE) is not installed.")
         }
         if (!ownerActive) {
-            blockers.add("CYVRA Sanitization Agent is not enrolled as Device Owner (required for silent wipeData).")
+            blockers.add("CYVRA Sanitization Agent is not enrolled as Device Owner yet (auto-enrolls when 0 FRP accounts & 0 secondary users).")
         }
-        if (accountCount > 0) {
-            blockers.add("$accountCount active user account(s) detected (${accountProviders.joinToString(", ")}). Android requires 0 accounts before Device Owner enrollment.")
+        if (accSummary.frpCount > 0) {
+            blockers.add("${accSummary.frpCount} FRP-protected OS/OEM account(s) detected (${accSummary.frpProviders.joinToString(", ")}). Android OS requires signing these out before silent Device Owner wipe.")
+        }
+        if (accSummary.thirdPartyCount > 0) {
+            blockers.add("${accSummary.thirdPartyCount} non-FRP 3rd-party app account(s) detected (${accSummary.thirdPartyProviders.joinToString(", ")}) — CYVRA can auto-clear these after sanitization authorization.")
         }
         if (secondaryUserCount > 0) {
-            blockers.add("$secondaryUserCount secondary/cloned user profile(s) detected (e.g. Work Profile, App Cloner / Multi-App user 999). Remove secondary users before Device Owner enrollment.")
+            blockers.add("$secondaryUserCount secondary/cloned user profile(s) detected (Work Profile / App Cloner / Multi-App). Remove secondary profiles before Device Owner enrollment.")
+        }
+        if (!lastDpmError.isNullOrBlank()) {
+            blockers.add("Last Android DPM response: $lastDpmError")
         }
 
-        val guidance = buildOemGuidance(manufacturer, oemSkin, accountCount, secondaryUserCount, ownerActive)
+        val guidance = buildOemGuidance(
+            manufacturer = manufacturer,
+            oemSkin = oemSkin,
+            frpAccountCount = accSummary.frpCount,
+            frpProviders = accSummary.frpProviders,
+            thirdPartyAccountCount = accSummary.thirdPartyCount,
+            secondaryUserCount = secondaryUserCount,
+            ownerActive = ownerActive,
+        )
 
         return SanitizationPrerequisites(
             serial = serial,
@@ -424,12 +479,17 @@ class HostDestructiveWipeProvider(
             deviceAdminActive = adminActive,
             accountCount = accountCount,
             accountProviders = accountProviders,
+            frpAccountCount = accSummary.frpCount,
+            frpAccountProviders = accSummary.frpProviders,
+            thirdPartyAccountCount = accSummary.thirdPartyCount,
+            thirdPartyAccountProviders = accSummary.thirdPartyProviders,
             secondaryUserCount = secondaryUserCount,
-            canAutoProvisionDeviceOwner = !ownerActive && accountCount == 0 && secondaryUserCount == 0,
+            canAutoProvisionDeviceOwner = !ownerActive && accSummary.frpCount == 0 && secondaryUserCount == 0,
             silentWipeReady = installed && ownerActive,
             assistedResetAvailable = true,
             blockers = blockers,
             oemGuidance = guidance,
+            lastDpmError = lastDpmError,
         )
     }
 
@@ -531,17 +591,17 @@ class HostDestructiveWipeProvider(
      *    security errors (ColorOS / HyperOS / FuntouchOS) into clear instructions, and re-verifies
      *    via [preflight] that `WipeEligibility.ELIGIBLE` is genuinely established.
      */
-    fun provisionDeviceOwner(): Pair<Boolean, String> {
+    fun provisionDeviceOwner(clearThirdPartyAccounts: Boolean = true): Pair<Boolean, String> {
         val existingOwner = deviceOwnerPresent()
         if (existingOwner == true && agentInstalled() == true) {
             return true to "Device Owner is already active for CYVRA Sanitization Agent."
         }
 
-        val (accountCount, accountProviders) = inspectAccounts()
-        if (accountCount > 0) {
+        var accSummary = inspectAccountsDetailed()
+        if (accSummary.frpCount > 0) {
             return false to
-                "Android refuses Device Owner provisioning while $accountCount account(s) exist (${accountProviders.joinToString(", ")}). " +
-                "Click 'Open Accounts on Phone', remove all Google/OEM/app accounts, then retry 'Enroll Device Owner'."
+                "Android OS blocks Device Owner provisioning while ${accSummary.frpCount} FRP-protected account(s) exist (${accSummary.frpProviders.joinToString(", ")}). " +
+                "Sign out Google/OEM FRP accounts on the phone (CYVRA will auto-clear remaining 3rd-party app accounts and enroll automatically once FRP accounts hit 0)."
         }
 
         val secondaryUsers = countSecondaryUsers()
@@ -549,6 +609,18 @@ class HostDestructiveWipeProvider(
             return false to
                 "Android refuses Device Owner provisioning while $secondaryUsers secondary/cloned user profile(s) exist " +
                 "(e.g. Work Profile or ColorOS/MIUI App Cloner). Remove secondary profiles in Settings -> Users / App Cloner, then retry."
+        }
+
+        // If 0 FRP accounts exist and only non-FRP 3rd-party app accounts remain, clear those
+        // user-installed packages cleanly over authorized ADB before running dpm set-device-owner.
+        if (accSummary.thirdPartyCount > 0 && clearThirdPartyAccounts) {
+            clearNonFrpThirdPartyAccounts(accSummary.thirdPartyRawTypes)
+            accSummary = inspectAccountsDetailed()
+        }
+        if (accSummary.totalCount > 0) {
+            return false to
+                "Android refuses Device Owner provisioning while ${accSummary.totalCount} account(s) remain (${accSummary.allProviders.joinToString(", ")}). " +
+                "Remove remaining accounts in Settings -> Accounts, then retry."
         }
 
         // Ensure com.cyvra.sanitization (NOT co.in.cyvra.mobile) is installed
@@ -596,35 +668,77 @@ class HostDestructiveWipeProvider(
         }
     }
 
-    private fun inspectAccounts(): Pair<Int, List<String>> {
-        val accountsDump = adbClient.runShell(serial, "dumpsys account")
-        if (!accountsDump.isSuccess) return 0 to emptyList()
-        val accountLines = accountsDump.stdout.lines().filter { it.trim().startsWith("Account {") }
-        val headerCount = Regex("Accounts:\\s*(\\d+)").find(accountsDump.stdout)
-            ?.groupValues?.getOrNull(1)?.toIntOrNull()
-        val count = maxOf(headerCount ?: 0, accountLines.size)
+    /**
+     * Legitimately clears/uninstalls user-installed (`pm list packages -3`) third-party packages
+     * that own non-FRP app accounts (e.g. Telegram, WPS Office, Zepto, WhatsApp) over authorized ADB.
+     *
+     * STRICT SAFETY GUARD:
+     * - NEVER targets system apps, FRP account authenticators (Google, Samsung, OPPO/HeyTap, Xiaomi/Mi,
+     *   Vivo, Huawei), Android framework packages, or CYVRA packages (`com.cyvra.*` / `co.in.cyvra.*`).
+     * - Only runs against packages explicitly present in `pm list packages -3` (user-installed apps).
+     */
+    internal fun clearNonFrpThirdPartyAccounts(thirdPartyRawTypes: List<String>): Int {
+        if (thirdPartyRawTypes.isEmpty()) return 0
+        val thirdPartyPkgsRes = adbClient.runShell(serial, "pm list packages -3")
+        if (!thirdPartyPkgsRes.isSuccess) return 0
+        val userInstalled = thirdPartyPkgsRes.stdout.lines()
+            .mapNotNull { line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith(PACKAGE_LINE_PREFIX)) trimmed.removePrefix(PACKAGE_LINE_PREFIX).trim() else null
+            }
+            .filter { pkg ->
+                pkg.matches(Regex("""^[A-Za-z0-9._]+$""")) &&
+                    !pkg.startsWith("com.cyvra") &&
+                    !pkg.startsWith("co.in.cyvra") &&
+                    !isProtectedFrpPackage(pkg)
+            }
+            .toSet()
+        if (userInstalled.isEmpty()) return 0
 
-        val typeRegex = Regex("""type=([^,\s}]+)""")
-        val grouped = accountLines
-            .mapNotNull { line -> typeRegex.find(line)?.groupValues?.getOrNull(1) }
-            .groupingBy { friendlyProviderName(it) }
-            .eachCount()
-            .entries
-            .sortedByDescending { it.value }
-            .map { "${it.key} (${it.value})" }
+        // Also parse RegisteredServicesCache from dumpsys account to map authenticator types -> package names
+        val authMap = parseAuthenticatorPackages(adbClient.runShell(serial, "dumpsys account").stdout)
+        val targets = linkedSetOf<String>()
+        for (rawType in thirdPartyRawTypes) {
+            if (isFrpAccountType(rawType)) continue
+            val mappedPkg = authMap[rawType]
+            if (mappedPkg != null && mappedPkg in userInstalled) {
+                targets.add(mappedPkg)
+                continue
+            }
+            // Fallback match when account type equals or prefixes the user-installed package name
+            userInstalled.firstOrNull { pkg ->
+                rawType.equals(pkg, ignoreCase = true) ||
+                    rawType.startsWith("$pkg.", ignoreCase = true) ||
+                    pkg.startsWith(rawType.substringBeforeLast('.'), ignoreCase = true) && rawType.count { it == '.' } >= 2
+            }?.let { targets.add(it) }
+        }
 
-        return count to grouped
+        var cleared = 0
+        for (pkg in targets) {
+            val clearRes = adbClient.runShell(serial, "pm clear $pkg")
+            val uninstallRes = adbClient.runShell(serial, "pm uninstall --user 0 $pkg")
+            if (clearRes.isSuccess || uninstallRes.isSuccess) {
+                cleared++
+            }
+        }
+        return cleared
     }
 
-    private fun friendlyProviderName(rawType: String): String = when {
-        rawType == "com.google" -> "Google"
-        rawType.contains("oplus") || rawType.contains("heytap") || rawType.contains("oppo") -> "OPPO/HeyTap"
-        rawType.contains("samsung") || rawType.contains("osp") -> "Samsung"
-        rawType.contains("xiaomi") -> "Xiaomi/Mi"
-        rawType.contains("vivo") -> "Vivo"
-        rawType.contains("whatsapp") -> "WhatsApp"
-        rawType.contains("telegram") -> "Telegram"
-        else -> rawType.substringAfterLast('.')
+    private fun inspectAccountsDetailed(): AccountInspectionSummary {
+        val accountsDump = adbClient.runShell(serial, "dumpsys account")
+        if (!accountsDump.isSuccess) {
+            return AccountInspectionSummary(
+                totalCount = 0,
+                frpCount = 0,
+                thirdPartyCount = 0,
+                allProviders = emptyList(),
+                frpProviders = emptyList(),
+                thirdPartyProviders = emptyList(),
+                thirdPartyRawTypes = emptyList(),
+                dumpAnswered = false,
+            )
+        }
+        return parseAccountSummary(accountsDump.stdout)
     }
 
     private fun countSecondaryUsers(): Int {
@@ -652,36 +766,41 @@ class HostDestructiveWipeProvider(
     private fun buildOemGuidance(
         manufacturer: String,
         oemSkin: String,
-        accountCount: Int,
+        frpAccountCount: Int,
+        frpProviders: List<String>,
+        thirdPartyAccountCount: Int,
         secondaryUserCount: Int,
         ownerActive: Boolean,
     ): List<String> {
         if (ownerActive) {
-            return listOf("Device Owner is active — ready for silent hardware-backed cryptographic factory reset.")
+            return listOf("Device Owner is active — ready for 100% zero-touch silent cryptographic factory reset.")
         }
         val mfr = manufacturer.lowercase()
         val steps = mutableListOf<String>()
-        if (accountCount > 0) {
-            steps.add("Remove all $accountCount active account(s) in Android Settings -> Accounts (use 'Open Accounts on Phone').")
+        if (frpAccountCount > 0) {
+            steps.add("Action required: Sign out $frpAccountCount FRP-protected OS/OEM account(s) (${frpProviders.joinToString(", ")}) in Android Settings -> Accounts. Android OS enforces FRP and prevents silent removal over ADB.")
+        } else if (thirdPartyAccountCount > 0) {
+            steps.add("0 FRP accounts detected! CYVRA will automatically clear the $thirdPartyAccountCount non-FRP third-party app account(s) and enroll Device Owner when you run Zero-Touch Sanitize.")
+        } else {
+            steps.add("0 active accounts detected — device is clean and eligible for automatic Device Owner enrollment & silent wipe.")
         }
         if (secondaryUserCount > 0) {
-            steps.add("Remove $secondaryUserCount secondary/cloned user profile(s) (Work Profile or App Cloner).")
+            steps.add("Action required: Remove $secondaryUserCount secondary/cloned user profile(s) (Work Profile or App Cloner).")
         }
         when {
             mfr.contains("oppo") || mfr.contains("oneplus") || mfr.contains("realme") || oemSkin.contains("ColorOS", ignoreCase = true) -> {
-                steps.add("OPPO/ColorOS requirement: In Developer Options, turn ON 'Disable permission monitoring' before clicking 'Enroll Device Owner'.")
+                steps.add("OPPO/ColorOS OEM toggle: In Developer Options, enable 'Disable permission monitoring' so Android allows automatic Device Owner enrollment.")
             }
             mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") -> {
-                steps.add("Xiaomi/HyperOS requirement: In Developer Options, turn ON 'USB debugging (Security settings)' before clicking 'Enroll Device Owner'.")
+                steps.add("Xiaomi/HyperOS OEM toggle: In Developer Options, enable 'USB debugging (Security settings)' so Android allows automatic Device Owner enrollment.")
             }
             mfr.contains("vivo") || mfr.contains("iqoo") -> {
-                steps.add("Vivo/FuntouchOS requirement: In Developer Options, turn ON 'USB debugging (Security settings)' before clicking 'Enroll Device Owner'.")
+                steps.add("Vivo/FuntouchOS OEM toggle: In Developer Options, enable 'USB debugging (Security settings)' so Android allows automatic Device Owner enrollment.")
             }
             mfr.contains("samsung") -> {
-                steps.add("Samsung One UI requirement: Ensure both Google and Samsung accounts (and Secure Folder if enabled) are signed out.")
+                steps.add("Samsung One UI note: Confirm both Google & Samsung accounts (plus Secure Folder, if configured) are signed out; CYVRA handles Device Owner enrollment automatically.")
             }
         }
-        steps.add("Alternative (works immediately on any brand without removing accounts first): Use 'Assisted Platform Reset' to open Factory Reset directly on the device or reboot into Recovery.")
         return steps
     }
 
@@ -737,6 +856,135 @@ class HostDestructiveWipeProvider(
         const val DEVICE_OWNER_HEADING = "Device Owner:"
         const val CMD_AGENT_PRESENT = "pm list packages $AGENT_PACKAGE"
         const val CMD_DEVICE_POLICY = "dumpsys device_policy"
+
+        /**
+         * Parses `dumpsys account` across all OEM Android 8–16 formats (including Samsung One UI,
+         * which omits `Accounts: 0` completely when no accounts exist).
+         */
+        internal fun parseAccountSummary(dump: String): AccountInspectionSummary {
+            val dumpAnswered = dump.contains("UserInfo{") || dump.contains("Accounts:")
+            if (!dumpAnswered) {
+                return AccountInspectionSummary(
+                    totalCount = 0,
+                    frpCount = 0,
+                    thirdPartyCount = 0,
+                    allProviders = emptyList(),
+                    frpProviders = emptyList(),
+                    thirdPartyProviders = emptyList(),
+                    thirdPartyRawTypes = emptyList(),
+                    dumpAnswered = false,
+                )
+            }
+
+            val accountLines = dump.lines().filter { it.trim().startsWith("Account {") }
+            val headerCount = Regex("Accounts:\\s*(\\d+)").findAll(dump)
+                .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+                .sum()
+            val totalCount = maxOf(headerCount, accountLines.size)
+
+            val typeRegex = Regex("""type=([^,\s}]+)""")
+            val rawTypes = accountLines.mapNotNull { line -> typeRegex.find(line)?.groupValues?.getOrNull(1) }
+
+            val frpRaw = rawTypes.filter { isFrpAccountType(it) }
+            val thirdPartyRaw = rawTypes.filterNot { isFrpAccountType(it) }
+
+            fun formatGrouped(types: List<String>): List<String> =
+                types.groupingBy { friendlyProviderName(it) }
+                    .eachCount()
+                    .entries
+                    .sortedByDescending { it.value }
+                    .map { "${it.key} (${it.value})" }
+
+            // If header reported accounts beyond parsed Account{} lines (rare OEM redaction), treat unknown delta conservatively as FRP
+            val unparsedDelta = (totalCount - rawTypes.size).coerceAtLeast(0)
+            val frpCount = frpRaw.size + unparsedDelta
+            val frpProviders = buildList {
+                addAll(formatGrouped(frpRaw))
+                if (unparsedDelta > 0) add("Unclassified ($unparsedDelta)")
+            }
+
+            return AccountInspectionSummary(
+                totalCount = totalCount,
+                frpCount = frpCount,
+                thirdPartyCount = thirdPartyRaw.size,
+                allProviders = formatGrouped(rawTypes).ifEmpty {
+                    if (unparsedDelta > 0) listOf("Active ($unparsedDelta)") else emptyList()
+                },
+                frpProviders = frpProviders,
+                thirdPartyProviders = formatGrouped(thirdPartyRaw),
+                thirdPartyRawTypes = thirdPartyRaw.distinct(),
+                dumpAnswered = true,
+            )
+        }
+
+        internal fun isZeroAccountsDump(dump: String): Boolean {
+            val summary = parseAccountSummary(dump)
+            return summary.dumpAnswered && summary.totalCount == 0
+        }
+
+        internal fun isFrpAccountType(rawType: String): Boolean {
+            val t = rawType.trim().lowercase()
+            return t == "com.google" ||
+                t == "com.google.work" ||
+                t.contains("osp.app.signin") ||
+                t.contains("samsung") ||
+                t.contains("oplus") ||
+                t.contains("heytap") ||
+                t.contains("oppo") ||
+                t.contains("oneplus") ||
+                t.contains("xiaomi") ||
+                t.contains("miui") ||
+                t.contains("vivo") ||
+                t.contains("huawei") ||
+                t.contains("hwid") ||
+                t.contains("honor") ||
+                t.contains("motorola") ||
+                t.contains("flyme")
+        }
+
+        internal fun isProtectedFrpPackage(pkg: String): Boolean {
+            val p = pkg.trim().lowercase()
+            return p.startsWith("com.google.android.gms") ||
+                p.startsWith("com.google.android.gsf") ||
+                p.startsWith("com.android.") ||
+                p.startsWith("com.samsung.") ||
+                p.startsWith("com.osp.") ||
+                p.startsWith("com.oplus.") ||
+                p.startsWith("com.heytap.") ||
+                p.startsWith("com.coloros.") ||
+                p.startsWith("com.oppo.") ||
+                p.startsWith("com.xiaomi.") ||
+                p.startsWith("com.miui.") ||
+                p.startsWith("com.vivo.") ||
+                p.startsWith("com.huawei.")
+        }
+
+        internal fun friendlyProviderName(rawType: String): String = when {
+            rawType == "com.google" -> "Google"
+            rawType.contains("oplus") || rawType.contains("heytap") || rawType.contains("oppo") -> "OPPO/HeyTap"
+            rawType.contains("samsung") || rawType.contains("osp") -> "Samsung"
+            rawType.contains("xiaomi") || rawType.contains("miui") -> "Xiaomi/Mi"
+            rawType.contains("vivo") -> "Vivo"
+            rawType.contains("huawei") || rawType.contains("hwid") -> "Huawei"
+            rawType.contains("whatsapp") -> "WhatsApp"
+            rawType.contains("telegram") -> "Telegram"
+            rawType.contains("tachyon") -> "Google Meet"
+            rawType.contains("moffice") || rawType.contains("wps") -> "WPS Office"
+            else -> rawType.substringAfterLast('.')
+        }
+
+        internal fun parseAuthenticatorPackages(dump: String): Map<String, String> {
+            val regex = Regex("""AuthenticatorDescription\s*\{type=([^}\s,]+)\},\s*ComponentInfo\{([^/]+)/""")
+            val map = mutableMapOf<String, String>()
+            for (match in regex.findAll(dump)) {
+                val type = match.groupValues.getOrNull(1)?.trim().orEmpty()
+                val pkg = match.groupValues.getOrNull(2)?.trim().orEmpty()
+                if (type.isNotEmpty() && pkg.isNotEmpty()) {
+                    map[type] = pkg
+                }
+            }
+            return map
+        }
 
         /**
          * Strictly parses `dumpsys device_policy` output across Android 8–16.

@@ -2873,4 +2873,85 @@ td.col-stage.hue-green .stage-seg {
   gap: 16px;
 }
 
+/* ---- v2.3.0: Parallel Rack Bar, 4-Tab Nav Badges, Slot Target Pill & Inline Post-Reboot Banners ---- */
+.parallel-rack-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-left: 8px;
+  border-left: 1px solid #e2e8f0;
+}
+
+.nav-badge-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #0f172a;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.nav-optional-tag {
+  margin-left: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.wizard-target-slot {
+  color: #1d4ed8;
+  font-weight: 700;
+}
+
+.detail-inline-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 7px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+}
+
+.detail-inline-banner.is-reboot {
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  color: #1e3a8a;
+}
+
+.detail-inline-banner.is-action {
+  background: #fffbeb;
+  border: 1px solid #fbbf24;
+  color: #92400e;
+}
+
+.detail-inline-banner.is-closed {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+
+.detail-inline-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+
 

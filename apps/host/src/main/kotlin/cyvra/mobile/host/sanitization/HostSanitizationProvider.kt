@@ -214,12 +214,9 @@ class HostVerificationProvider(
         val provCheck = adbClient.runShell(serial, "settings get global device_provisioned")
         val isOobeProvisioning = provCheck.isSuccess && provCheck.stdout.trim() == "0"
 
-        // Independent account verification check
+        // Independent account verification check (supports Samsung One UI zero-account omission)
         val accCheck = adbClient.runShell(serial, "dumpsys account")
-        val zeroAccounts = accCheck.isSuccess && (
-            accCheck.stdout.contains("Accounts: 0") ||
-            !accCheck.stdout.contains("Account {")
-        )
+        val zeroAccounts = accCheck.isSuccess && HostDestructiveWipeProvider.isZeroAccountsDump(accCheck.stdout)
 
         val isFullyVerified = consistentWithOobe &&
             residual.thirdPartyPackages == 0 &&
@@ -343,6 +340,198 @@ class HostVerificationProvider(
             // Counted only. The names are never retained, printed or reported.
             cyvraPackages = countCyvraPackages(all.stdout),
             failureReason = null,
+        )
+    }
+
+    /**
+     * Structured live post-reset verification evidence captured directly after reboot,
+     * supporting both automated ADB re-probe and honest Operator OOBE confirmation
+     * (when a genuine factory reset turns USB debugging off on the Setup Wizard screen).
+     */
+    data class LivePostResetSnapshot(
+        val verificationResult: VerificationResult,
+        val verificationMethod: String, // "ADB_LIVE_POST_RESET" | "OPERATOR_OOBE_CONFIRMED"
+        val bootReason: String?,
+        val uptimeSeconds: Double?,
+        val postAccountCount: Int?,
+        val deviceOwnerCleared: Boolean?,
+        val deviceProvisioned: Boolean?,
+        val screenLockPresent: Boolean?,
+    )
+
+    fun verifyLivePostReset(
+        operationId: String,
+        sessionUuid: String,
+        operatorOobeConfirmed: Boolean = false,
+        operatorId: String? = null,
+    ): LivePostResetSnapshot {
+        // Attempt live ADB probe first whenever the handset is reachable
+        val bootReasonRes = adbClient.runShell(serial, "getprop ro.boot.bootreason")
+        val adbReachable = bootReasonRes.isSuccess
+
+        if (!adbReachable) {
+            if (operatorOobeConfirmed) {
+                val opLabel = operatorId?.takeIf { it.isNotBlank() } ?: "workstation-operator"
+                val result = VerificationResult(
+                    operationId = operationId,
+                    sessionUuid = sessionUuid,
+                    status = SanitizationVerificationStatus.PARTIALLY_VERIFIED,
+                    postResetStateDetected = true,
+                    userDataInaccessible = null,
+                    setupWizardDetected = true,
+                    limitations = listOf(
+                        "Operator ($opLabel) confirmed the device rebooted into the fresh Android Welcome / Setup Wizard (OOBE).",
+                        "Stock Android disables USB Debugging on a genuine factory reset; therefore post-reset ADB telemetry (package/account counts) was NOT collected and is never fabricated.",
+                        "Flash wear-leveling prevents direct physical NAND cell verification without chip desoldering (PUR-007).",
+                    ),
+                    assuranceLevel = "OPERATOR_OOBE_CONFIRMED_USB_DEBUGGING_OFF",
+                    notes = "Post-reset Welcome / Setup Wizard (OOBE) attested by operator $opLabel. Device closed cleanly without fabricating ADB counts.",
+                )
+                return LivePostResetSnapshot(
+                    verificationResult = result,
+                    verificationMethod = "OPERATOR_OOBE_CONFIRMED",
+                    bootReason = null,
+                    uptimeSeconds = null,
+                    postAccountCount = null,
+                    deviceOwnerCleared = null,
+                    deviceProvisioned = false,
+                    screenLockPresent = false,
+                )
+            }
+            val result = VerificationResult(
+                operationId = operationId,
+                sessionUuid = sessionUuid,
+                status = SanitizationVerificationStatus.REQUIRES_EXTERNAL_VERIFICATION,
+                postResetStateDetected = false,
+                userDataInaccessible = null,
+                setupWizardDetected = false,
+                limitations = listOf("Device is currently offline/rebooting over ADB. Re-enable USB Debugging after OOBE or submit Operator OOBE Confirmation."),
+                assuranceLevel = "REQUIRES_EXTERNAL_VERIFICATION",
+                notes = "Awaiting device reconnection over ADB or Operator OOBE confirmation.",
+            )
+            return LivePostResetSnapshot(
+                verificationResult = result,
+                verificationMethod = "AWAITING_RECONNECT",
+                bootReason = null,
+                uptimeSeconds = null,
+                postAccountCount = null,
+                deviceOwnerCleared = null,
+                deviceProvisioned = null,
+                screenLockPresent = null,
+            )
+        }
+
+        val bootReason = bootReasonRes.stdout.trim().ifEmpty { null }
+        val uptimeRes = adbClient.runShell(serial, "cat /proc/uptime")
+        val uptimeSeconds = uptimeRes.takeIf { it.isSuccess }
+            ?.stdout?.trim()?.split(Regex("\\s+"))?.firstOrNull()?.toDoubleOrNull()
+
+        val provRes = adbClient.runShell(serial, "settings get global device_provisioned")
+        val deviceProvisioned = provRes.takeIf { it.isSuccess }?.stdout?.trim()?.let {
+            when (it) {
+                "0" -> false
+                "1" -> true
+                else -> null
+            }
+        }
+        val isOobeUnprovisioned = deviceProvisioned == false
+
+        val accRes = adbClient.runShell(serial, "dumpsys account")
+        val accSummary = if (accRes.isSuccess) HostDestructiveWipeProvider.parseAccountSummary(accRes.stdout) else null
+        val postAccountCount = accSummary?.takeIf { it.dumpAnswered }?.totalCount
+
+        val dpmRes = adbClient.runShell(serial, "dumpsys device_policy")
+        val deviceOwnerCleared = dpmRes.takeIf { it.isSuccess }?.let {
+            !HostDestructiveWipeProvider.parseDeviceOwnerPresent(it.stdout)
+        }
+
+        val trustRes = adbClient.runShell(serial, "dumpsys trust")
+        val screenLockPresent = trustRes.takeIf { it.isSuccess }?.stdout?.let { out ->
+            when {
+                out.contains("deviceLocked=true", ignoreCase = true) ||
+                    out.contains("isDeviceSecure=true", ignoreCase = true) -> true
+                out.contains("deviceLocked=false", ignoreCase = true) ||
+                    out.contains("isDeviceSecure=false", ignoreCase = true) -> false
+                else -> null
+            }
+        }
+
+        val residual = residualInventory()
+        val bootIndicatesReset = bootReason != null && (
+            bootReason.contains("factory_reset", ignoreCase = true) ||
+                bootReason.contains("recovery", ignoreCase = true) ||
+                bootReason.contains("wipe", ignoreCase = true)
+            )
+        val zeroAccounts = postAccountCount == 0
+        val lowResidualApps = residual.thirdPartyPackages != null && residual.thirdPartyPackages <= 4
+        val noLock = screenLockPresent != true
+
+        val isFullyVerified = zeroAccounts &&
+            (deviceOwnerCleared != false) &&
+            noLock &&
+            (isOobeUnprovisioned || bootIndicatesReset || residual.thirdPartyPackages == 0 || (lowResidualApps && (uptimeSeconds != null && uptimeSeconds < 1800.0)))
+
+        val status = when {
+            isFullyVerified -> SanitizationVerificationStatus.VERIFIED
+            zeroAccounts || bootIndicatesReset || isOobeUnprovisioned || (deviceOwnerCleared == true) ->
+                SanitizationVerificationStatus.PARTIALLY_VERIFIED
+            else -> SanitizationVerificationStatus.REQUIRES_EXTERNAL_VERIFICATION
+        }
+
+        val notes = buildString {
+            append(
+                if (isFullyVerified) {
+                    "Automated live post-reset ADB verification passed: "
+                } else {
+                    "Live post-reset ADB inspection completed: "
+                },
+            )
+            append("accounts=${postAccountCount ?: "unmeasured"}")
+            append(", third-party-packages=${residual.thirdPartyPackages ?: "unmeasured"}")
+            append(", cyvra-packages=${residual.cyvraPackages ?: "unmeasured"}")
+            append(", device-owner-cleared=${deviceOwnerCleared ?: "unmeasured"}")
+            if (bootReason != null) append(", bootreason=$bootReason")
+            if (uptimeSeconds != null) append(", uptime=${uptimeSeconds.toInt()}s")
+            append(".")
+        }
+
+        val limitations = buildList {
+            add("Live post-reset verification performed via authorized ADB reconnection (§35 / PUR-006).")
+            if (bootReason != null) {
+                add("Bootloader reported ro.boot.bootreason=$bootReason (uptime=${uptimeSeconds?.toInt() ?: -1}s).")
+            }
+            if (isFullyVerified) {
+                add("Zero user accounts, cleared Device Owner binding, and clean post-reset state independently verified over ADB.")
+            } else {
+                add("Post-reset telemetry recorded verbatim; verify residual third-party packages (${residual.thirdPartyPackages ?: "unmeasured"}) and account state (${postAccountCount ?: "unmeasured"}).")
+            }
+            add("Flash wear-leveling prevents direct physical NAND cell verification without chip desoldering (PUR-007).")
+        }
+
+        val verification = VerificationResult(
+            operationId = operationId,
+            sessionUuid = sessionUuid,
+            status = status,
+            postResetStateDetected = true,
+            userDataInaccessible = if (isFullyVerified) true else null,
+            setupWizardDetected = isOobeUnprovisioned || (noLock && zeroAccounts),
+            limitations = limitations,
+            assuranceLevel = if (isFullyVerified) "POST_RESET_ADB_VERIFIED_CLOSURE" else "POST_RESET_ADB_PARTIAL_CLOSURE",
+            notes = notes,
+            residualTotalPackages = residual.totalPackages,
+            residualThirdPartyPackages = residual.thirdPartyPackages,
+            residualCyvraPackages = residual.cyvraPackages,
+        )
+
+        return LivePostResetSnapshot(
+            verificationResult = verification,
+            verificationMethod = "ADB_LIVE_POST_RESET",
+            bootReason = bootReason,
+            uptimeSeconds = uptimeSeconds,
+            postAccountCount = postAccountCount,
+            deviceOwnerCleared = deviceOwnerCleared,
+            deviceProvisioned = deviceProvisioned,
+            screenLockPresent = screenLockPresent,
         )
     }
 

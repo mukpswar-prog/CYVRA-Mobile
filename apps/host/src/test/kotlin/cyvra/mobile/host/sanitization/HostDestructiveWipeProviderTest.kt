@@ -237,12 +237,12 @@ class HostDestructiveWipeProviderTest {
 
     @Test
     fun `agent orchestrator parses Android 16 sdkInt and management isDeviceOwner without falling back to UNSUPPORTED_METHOD`() {
-        val assessPayload = """{"schemaVersion":"cyvra.agent.assessment.v2","agentVersion":"2.2.3","timestampMs":1797337458000,"hardware":{"manufacturer":"OPPO","model":"CPH2693"},"storage":{"dataTotalBytes":109270000000,"dataAvailBytes":44170000000},"system":{"androidVersion":"16","sdkInt":36,"buildFingerprint":"OPPO/CPH2693IN:16"},"security":{"isEncrypted":true,"isDeviceSecure":false,"hasStrongBox":false},"management":{"isDeviceOwner":false,"isAdminActive":false},"methodQualification":{"recommendedMethod":"CLEAR_PLATFORM_RESET"}}"""
+        val assessPayload = """{"schemaVersion":"cyvra.agent.assessment.v2","agentVersion":"2.3.0","timestampMs":1797337458000,"hardware":{"manufacturer":"OPPO","model":"CPH2693"},"storage":{"dataTotalBytes":109270000000,"dataAvailBytes":44170000000},"system":{"androidVersion":"16","sdkInt":36,"buildFingerprint":"OPPO/CPH2693IN:16"},"security":{"isEncrypted":true,"isDeviceSecure":false,"hasStrongBox":false},"management":{"isDeviceOwner":false,"isAdminActive":false},"methodQualification":{"recommendedMethod":"CLEAR_PLATFORM_RESET"}}"""
         val runner = ProcessRunner { command, _ ->
             val cmd = command.joinToString(" ")
             when {
                 cmd.contains("dumpsys package com.cyvra.sanitization") ->
-                    DefaultProcessExecutionResult(0, "    versionName=2.2.3\n", "")
+                    DefaultProcessExecutionResult(0, "    versionName=2.3.0\n", "")
                 cmd.contains("-a com.cyvra.sanitization.HANDSHAKE") ->
                     DefaultProcessExecutionResult(0, """Broadcast completed: result=-1, data="{"status":"READY"}"""", "")
                 cmd.contains("-a com.cyvra.sanitization.ASSESS") ->
@@ -261,5 +261,111 @@ class HostDestructiveWipeProviderTest {
             cyvra.mobile.core.SanitizationMethodType.CLEAR_PLATFORM_RESET,
             session.qualification.qualifiedMethod,
         )
+    }
+
+    @Test
+    fun `samsung Android 11 zero-account dumpsys without Accounts 0 header auto-enrolls Device Owner`() {
+        // Real observed Samsung SM-A107F (Android 11) dumpsys account output with 0 accounts:
+        // Samsung completely omits the "Accounts: 0" line!
+        val samsungZeroAccountsDump = """
+            User UserInfo{0:Owner:c13}:
+              
+              AccountId, Action_Type, timestamp, UID, TableName, Key
+              Accounts History
+              
+              Active Sessions: 0
+        """.trimIndent()
+
+        assertTrue(HostDestructiveWipeProvider.isZeroAccountsDump(samsungZeroAccountsDump))
+        assertFalse(HostDestructiveWipeProvider.isZeroAccountsDump(""))
+
+        var enrolled = false
+        val runner = ProcessRunner { command, _ ->
+            val cmd = command.joinToString(" ")
+            when {
+                cmd.contains("pm list packages") -> DefaultProcessExecutionResult(0, agentPresent, "")
+                cmd.contains("dumpsys account") -> DefaultProcessExecutionResult(0, samsungZeroAccountsDump, "")
+                cmd.contains("pm list users") -> DefaultProcessExecutionResult(0, "Users:\n\tUserInfo{0:Owner:c13} running\n", "")
+                cmd.contains("dpm set-device-owner") -> {
+                    enrolled = true
+                    DefaultProcessExecutionResult(0, "Success: Device owner set to package ComponentInfo{com.cyvra.sanitization/.SanitizationAdmin}", "")
+                }
+                cmd.contains("dumpsys device_policy") ->
+                    DefaultProcessExecutionResult(0, if (enrolled) ownerPresent else ownerAbsent, "")
+                else -> DefaultProcessExecutionResult(0, "", "")
+            }
+        }
+
+        val (eligibility, reason) = HostDestructiveWipeProvider(AdbClient(File("/mock/adb"), runner), "R9BN3015NQJ")
+            .preflight(cyvra.mobile.core.SanitizationMethodType.CLEAR_DEVICE_OWNER_WIPE)
+
+        assertTrue(enrolled, "preflight must automatically invoke dpm set-device-owner on 0-account Samsung")
+        assertEquals(WipeEligibility.ELIGIBLE, eligibility, reason)
+    }
+
+    @Test
+    fun `account summary distinguishes FRP accounts from auto-clearable 3rd-party app accounts`() {
+        val oppoDump = """
+            User UserInfo{0:Owner:4c13}:
+              Accounts: 7
+                Account {name=a@gmail.com, type=com.google}
+                Account {name=b@gmail.com, type=com.google}
+                Account {name=c@knsgroup.in, type=com.google}
+                Account {name=Meet, type=com.google.android.apps.tachyon}
+                Account {name=WPS Office, type=cn.wps.moffice}
+                Account {name=8808067477, type=org.telegram.messenger}
+                Account {name=Zepto, type=com.zepto.shared_account}
+        """.trimIndent()
+
+        val summary = HostDestructiveWipeProvider.parseAccountSummary(oppoDump)
+        assertTrue(summary.dumpAnswered)
+        assertEquals(7, summary.totalCount)
+        assertEquals(3, summary.frpCount)
+        assertEquals(4, summary.thirdPartyCount)
+        assertTrue(summary.frpProviders.any { it.startsWith("Google") })
+        assertTrue(summary.thirdPartyProviders.any { it.startsWith("Telegram") })
+    }
+
+    @Test
+    fun `zero FRP accounts with leftover 3rd-party app accounts auto-clears and enrolls Device Owner`() {
+        var clearedTelegram = false
+        var enrolled = false
+        val dumpBefore = """
+            User UserInfo{0:Owner:4c13}:
+              Accounts: 1
+                Account {name=user, type=org.telegram.messenger}
+              RegisteredServicesCache: 1 services
+                ServiceInfo: AuthenticatorDescription {type=org.telegram.messenger}, ComponentInfo{org.telegram.messenger/org.telegram.AuthService}, uid 10200
+        """.trimIndent()
+        val dumpAfter = "User UserInfo{0:Owner:4c13}:\n  Accounts: 0\n"
+
+        val runner = ProcessRunner { command, _ ->
+            val cmd = command.joinToString(" ")
+            when {
+                cmd.contains("pm list packages -3") ->
+                    DefaultProcessExecutionResult(0, "package:org.telegram.messenger\npackage:com.cyvra.sanitization\n", "")
+                cmd.contains("pm clear org.telegram.messenger") || cmd.contains("pm uninstall --user 0 org.telegram.messenger") -> {
+                    clearedTelegram = true
+                    DefaultProcessExecutionResult(0, "Success\n", "")
+                }
+                cmd.contains("pm list packages") -> DefaultProcessExecutionResult(0, agentPresent, "")
+                cmd.contains("dumpsys account") -> DefaultProcessExecutionResult(0, if (clearedTelegram) dumpAfter else dumpBefore, "")
+                cmd.contains("pm list users") -> DefaultProcessExecutionResult(0, "Users:\n\tUserInfo{0:Owner:4c13} running\n", "")
+                cmd.contains("dpm set-device-owner") -> {
+                    enrolled = true
+                    DefaultProcessExecutionResult(0, "Success: Device owner set", "")
+                }
+                cmd.contains("dumpsys device_policy") ->
+                    DefaultProcessExecutionResult(0, if (enrolled) ownerPresent else ownerAbsent, "")
+                else -> DefaultProcessExecutionResult(0, "", "")
+            }
+        }
+
+        val (eligibility, reason) = HostDestructiveWipeProvider(AdbClient(File("/mock/adb"), runner), "AEFAWOYLEME6HI8T")
+            .preflight(cyvra.mobile.core.SanitizationMethodType.CLEAR_DEVICE_OWNER_WIPE)
+
+        assertTrue(clearedTelegram, "Non-FRP 3rd-party app account package should be auto-cleared when 0 FRP accounts exist")
+        assertTrue(enrolled, "Device Owner should auto-enroll immediately after 3rd-party account clear")
+        assertEquals(WipeEligibility.ELIGIBLE, eligibility, reason)
     }
 }

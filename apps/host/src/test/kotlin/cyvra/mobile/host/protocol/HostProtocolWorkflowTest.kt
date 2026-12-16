@@ -1913,13 +1913,43 @@ class HostProtocolWorkflowTest {
         assertEquals("CONSOLIDATED_SANITIZE_AUTHORIZE", str(authorized, "workflowMode"))
         assertEquals("BLOCKED_NOT_ELIGIBLE", str(authorized, "executionStatus"))
         assertEquals(true, bool(authorized, "sanitizationAuditReportGenerated"))
-        assertEquals(true, bool(authorized, "sessionDisconnected"))
+        // v2.3.0 fix: a blocked sanitization attempt MUST NOT prematurely close/disconnect the
+        // session — operators must be able to resolve prerequisites and retry without losing a credit.
+        assertEquals(false, bool(authorized, "sessionDisconnected"))
 
         val auditPdfPath = assertNotNull(str(authorized, "pdfPath"))
         val auditPdfFile = File(auditPdfPath)
         assertTrue(auditPdfFile.isFile && auditPdfFile.length() > 0, "Audit PDF must exist on disk")
 
-        // Subsequent sanitization attempt on the disconnected session is refused until re-scanned.
+        // Retrying after a blocked prerequisite succeeds cleanly without DEVICE_SESSION_DISCONNECTED.
+        val retryAfterBlock = session.send(
+            HostCommand.SANITIZE_AUTHORIZE,
+            buildJsonObject {
+                put("serial", SERIAL)
+                put("acknowledged", true)
+                put("confirmationPhrase", phrase)
+                put("consolidated", true)
+            },
+        )
+        assertEquals(HostResponseStatus.OK, retryAfterBlock.status, retryAfterBlock.error?.message ?: "")
+
+        // Completing post-reboot closure via SANITIZE_VERIFY (operatorOobeConfirmed = true) generates
+        // the Device Closure Report PDF and closes the session cleanly.
+        val closure = session.send(
+            HostCommand.SANITIZE_VERIFY,
+            buildJsonObject {
+                put("serial", SERIAL)
+                put("operatorOobeConfirmed", true)
+                put("operatorId", "TECH-230")
+            },
+        )
+        assertEquals(HostResponseStatus.OK, closure.status, closure.error?.message ?: "")
+        assertEquals(true, bool(closure, "closureReportGenerated"))
+        assertEquals(true, bool(closure, "sessionClosed"))
+        val closurePdfPath = assertNotNull(str(closure, "closurePdfPath"))
+        assertTrue(File(closurePdfPath).let { it.isFile && it.length() > 0 }, "Device Closure PDF must exist")
+
+        // Subsequent sanitization attempt on the now-closed session is refused until re-scanned.
         val afterDisconnect = session.send(
             HostCommand.SANITIZE_AUTHORIZE,
             buildJsonObject {
@@ -2044,5 +2074,57 @@ class HostProtocolWorkflowTest {
         )
         assertError(wrongVerify, "SERIAL_MISMATCH")
         assertTrue(wrongVerify.payload.isEmpty())
+    }
+
+    @Test
+    fun operatorAttestation_generatesStandaloneStampedPdfWithNotesAndExportsSeparately() {
+        val session = Session()
+        val scan = session.scan()
+        assertEquals(HostResponseStatus.OK, scan.status)
+
+        val checkIds = cyvra.mobile.core.TechnicianChecklistCatalog.ids
+        val resultsArray = kotlinx.serialization.json.JsonArray(
+            checkIds.mapIndexed { idx, id ->
+                buildJsonObject {
+                    put("id", id)
+                    put("outcome", "PASS")
+                    if (idx == 0) {
+                        put("note", "Chassis clean, zero dents observed on bench")
+                    }
+                }
+            },
+        )
+
+        val recorded = session.send(
+            HostCommand.RECORD_CHECKLIST,
+            buildJsonObject {
+                put("serial", SERIAL)
+                put("operatorId", "TECH-STAMP-01")
+                put("results", resultsArray)
+            },
+        )
+        assertEquals(HostResponseStatus.OK, recorded.status, recorded.error?.message ?: "")
+        assertEquals(true, bool(recorded, "attestationReportGenerated"))
+        val recordedPdfPath = assertNotNull(str(recorded, "attestationPdfPath"))
+        val recordedPdf = File(recordedPdfPath)
+        assertTrue(recordedPdf.isFile && recordedPdf.length() > 500, "Standalone Attestation PDF must exist")
+        assertTrue(recordedPdf.name.contains("_OPERATOR_ATTESTATION_"), "Filename must be OPERATOR_ATTESTATION: ${recordedPdf.name}")
+        assertTrue(File("$recordedPdfPath.sha256").isFile, "SHA-256 sidecar must exist alongside stamped PDF")
+        val pdfHeader = recordedPdf.readText(Charsets.ISO_8859_1)
+        assertTrue(pdfHeader.startsWith("%PDF-"), "Must be valid PDF")
+
+        // Separate on-demand export of standalone Attestation PDF
+        val exported = session.send(
+            HostCommand.EXPORT_REPORT,
+            buildJsonObject {
+                put("serial", SERIAL)
+                put("reportType", "OPERATOR_ATTESTATION")
+                put("operatorId", "TECH-STAMP-01")
+            },
+        )
+        assertEquals(HostResponseStatus.OK, exported.status, exported.error?.message ?: "")
+        assertEquals("OPERATOR_ATTESTATION", str(exported, "reportType"))
+        val exportedPdfPath = assertNotNull(str(exported, "attestationPdfPath"))
+        assertTrue(File(exportedPdfPath).let { it.isFile && it.length() > 500 }, "Exported standalone Attestation PDF must exist")
     }
 }

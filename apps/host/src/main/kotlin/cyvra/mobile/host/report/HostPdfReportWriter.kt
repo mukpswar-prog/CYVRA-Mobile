@@ -1,6 +1,9 @@
 package cyvra.mobile.host.report
 
+import cyvra.mobile.core.TechnicianCheckOutcome
+import cyvra.mobile.core.TechnicianChecklistCatalog
 import cyvra.mobile.core.TechnicianChecklistRecord
+import cyvra.mobile.host.sanitization.HostVerificationProvider
 import cyvra.mobile.host.service.WorkstationDiagnosticExecutionResult
 import cyvra.mobile.host.service.WorkstationSanitizationLifecycleResult
 import cyvra.mobile.host.service.WorkstationSessionOrchestrator
@@ -51,6 +54,8 @@ class HostPdfReportWriter(
         const val TYPE_HW_SCAN = "HW_SCAN"
         const val TYPE_APP_SCAN = "APP_SCAN"
         const val TYPE_SANITIZATION_AUDIT = "SANITIZATION_AUDIT"
+        const val TYPE_DEVICE_CLOSURE = "DEVICE_CLOSURE_REPORT"
+        const val TYPE_OPERATOR_ATTESTATION = "OPERATOR_ATTESTATION"
 
         const val DOWNLOADS_DIR_PROPERTY = "cyvra.downloads.dir"
         const val DOWNLOADS_DIR_ENV = "CYVRA_DOWNLOADS_DIR"
@@ -119,7 +124,7 @@ class HostPdfReportWriter(
             val info = PDDocumentInformation()
             info.title = title
             info.author = "CYVORIQ Solutions"
-            info.creator = "CYVRA Mobile 2.2.3"
+            info.creator = "CYVRA Mobile 2.3.0"
             info.producer = "CYVRA Evidence Engine / Apache PDFBox 3.0.3"
             val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
             info.creationDate = cal
@@ -286,6 +291,170 @@ class HostPdfReportWriter(
             s.lineTo(555f, y)
             s.stroke()
             y -= 8f
+        }
+
+        fun addParagraph(text: String, bold: Boolean = false) {
+            val wrapped = wrapLines(text, 94)
+            wrapped.forEach { line ->
+                ensureSpace(13f)
+                val s = stream!!
+                s.beginText()
+                s.setFont(if (bold) fontBold else fontRegular, 8.5f)
+                s.newLineAtOffset(40f, y)
+                s.showText(line)
+                s.endText()
+                y -= 12.5f
+            }
+            y -= 4f
+        }
+
+        fun addWrappedTableRow(
+            cols: List<String>,
+            widths: List<Float>,
+            isBold: Boolean = false,
+            isMono: Boolean = false,
+        ) {
+            val wrappedCols = cols.mapIndexed { idx, col ->
+                val maxChars = (widths[idx] / 4.7f).toInt().coerceAtLeast(6)
+                wrapLines(col, maxChars)
+            }
+            val rowLines = wrappedCols.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+            val neededHeight = rowLines * 11.5f + 6f
+            ensureSpace(neededHeight)
+            val s = stream!!
+            val f = when {
+                isBold && isMono -> fontMonoBold
+                isBold -> fontBold
+                isMono -> fontMono
+                else -> fontRegular
+            }
+            for (lineIdx in 0 until rowLines) {
+                var curX = 40f
+                for (colIdx in cols.indices) {
+                    val lineText = wrappedCols[colIdx].getOrNull(lineIdx).orEmpty()
+                    if (lineText.isNotEmpty()) {
+                        s.beginText()
+                        s.setFont(f, 7.8f)
+                        s.newLineAtOffset(curX, y)
+                        s.showText(cleanText(lineText))
+                        s.endText()
+                    }
+                    curX += widths[colIdx]
+                }
+                y -= 11.5f
+            }
+            s.setStrokingColor(0.86f, 0.88f, 0.91f)
+            s.setLineWidth(0.25f)
+            s.moveTo(40f, y + 7f)
+            s.lineTo(555f, y + 7f)
+            s.stroke()
+            s.setStrokingColor(0f, 0f, 0f)
+            y -= 3f
+        }
+
+        /**
+         * Renders a crisp vector-drawn Official Seal Stamp box (used for Operator Attestation
+         * and Device Closure verification certificates). Pure PDFBox vector primitives — zero AWT.
+         */
+        fun addOfficialStamp(
+            bannerTitle: String,
+            stampHeadline: String,
+            lines: List<String>,
+            tone: String = "emerald", // "emerald" | "navy" | "amber"
+        ) {
+            val boxHeight = 112f
+            val boxWidth = 275f
+            ensureSpace(boxHeight + 16f)
+            val s = stream!!
+            val x = 280f
+            val bottomY = y - boxHeight
+
+            val (r, g, b) = when (tone) {
+                "amber" -> Triple(0.706f, 0.325f, 0.035f)
+                "navy" -> Triple(0.118f, 0.227f, 0.541f)
+                else -> Triple(0.024f, 0.373f, 0.275f)
+            }
+            val (bgR, bgG, bgB) = when (tone) {
+                "amber" -> Triple(0.996f, 0.969f, 0.914f)
+                "navy" -> Triple(0.937f, 0.965f, 0.996f)
+                else -> Triple(0.925f, 0.992f, 0.961f)
+            }
+
+            // Soft tinted stamp background
+            s.setNonStrokingColor(bgR, bgG, bgB)
+            s.addRect(x, bottomY, boxWidth, boxHeight)
+            s.fill()
+
+            // Outer heavy border + inner fine double border
+            s.setStrokingColor(r, g, b)
+            s.setLineWidth(2.0f)
+            s.addRect(x, bottomY, boxWidth, boxHeight)
+            s.stroke()
+            s.setLineWidth(0.7f)
+            s.addRect(x + 3.5f, bottomY + 3.5f, boxWidth - 7f, boxHeight - 7f)
+            s.stroke()
+
+            // Filled header ribbon
+            val ribbonH = 20f
+            s.setNonStrokingColor(r, g, b)
+            s.addRect(x + 3.5f, bottomY + boxHeight - 3.5f - ribbonH, boxWidth - 7f, ribbonH)
+            s.fill()
+
+            s.setNonStrokingColor(1f, 1f, 1f)
+            s.beginText()
+            s.setFont(fontBold, 8.2f)
+            s.newLineAtOffset(x + 12f, bottomY + boxHeight - 16.5f)
+            s.showText(cleanText(bannerTitle.take(44)))
+            s.endText()
+
+            // Stamp headline
+            s.setNonStrokingColor(r, g, b)
+            s.beginText()
+            s.setFont(fontBold, 13.5f)
+            s.newLineAtOffset(x + 12f, bottomY + boxHeight - 40f)
+            s.showText(cleanText(stampHeadline.take(30)))
+            s.endText()
+
+            // Stamp detail lines
+            var lineY = bottomY + boxHeight - 56f
+            s.setNonStrokingColor(0.12f, 0.16f, 0.22f)
+            lines.take(4).forEach { detail ->
+                s.beginText()
+                s.setFont(fontMonoBold, 7.6f)
+                s.newLineAtOffset(x + 12f, lineY)
+                s.showText(cleanText(detail.take(46)))
+                s.endText()
+                lineY -= 12f
+            }
+
+            // Left-side signature / provenance block aligned beside the stamp
+            s.setNonStrokingColor(0.15f, 0.18f, 0.24f)
+            s.beginText()
+            s.setFont(fontBold, 8.5f)
+            s.newLineAtOffset(40f, y - 16f)
+            s.showText("WORKSTATION SEAL & PROVENANCE")
+            s.endText()
+
+            val leftNotes = listOf(
+                "Issued by CYVRA Mobile Workstation Engine v2.3.0.",
+                "SHA-256 sidecar (.sha256) written alongside this PDF.",
+                "Raw hardware serials & personal content are withheld.",
+                "Tampering with any byte invalidates the SHA-256 seal.",
+            )
+            var leftY = y - 32f
+            leftNotes.forEach { note ->
+                s.beginText()
+                s.setFont(fontRegular, 7.8f)
+                s.newLineAtOffset(40f, leftY)
+                s.showText(cleanText(note))
+                s.endText()
+                leftY -= 13f
+            }
+
+            // Reset graphics state to black
+            s.setNonStrokingColor(0f, 0f, 0f)
+            s.setStrokingColor(0f, 0f, 0f)
+            y = bottomY - 12f
         }
 
         fun build(): ByteArray {
@@ -581,6 +750,272 @@ class HostPdfReportWriter(
             reportType = TYPE_SANITIZATION_AUDIT,
             serial = serial,
             sessionUuid = sessionUuid,
+            deviceLifecycleId = deviceLifecycleId,
+            now = now,
+            pdfBytes = builder.build(),
+        )
+    }
+
+    /**
+     * Generates the dedicated, standalone Operator Physical Attestation Report PDF
+     * featuring an Official Vector "OPERATOR ATTESTED" Seal Stamp, complete 14-point
+     * physical observations, technician notes, and SHA-256 tamper-evident sidecar.
+     */
+    fun writeOperatorAttestationPdf(
+        serial: String,
+        deviceLifecycleId: String,
+        scan: WorkstationDiagnosticExecutionResult,
+        checklist: TechnicianChecklistRecord,
+        operatorId: String,
+    ): WrittenPdfArtifact {
+        val now = Instant.now()
+        val opaqueRef = WorkstationSessionOrchestrator.opaqueDeviceRefFor(serial)
+        val docId = "CYVRA-ATT-${java.time.Year.now().value}-${checklist.checklistId.takeLast(6).uppercase()}"
+        val expected = TechnicianChecklistCatalog.ids
+        val byId = checklist.results.associateBy { it.id }
+
+        val passedCount = checklist.results.count { it.outcome == TechnicianCheckOutcome.PASS }
+        val failedCount = checklist.results.count { it.outcome == TechnicianCheckOutcome.DEFECT_OBSERVED }
+        val notApplicableCount = checklist.results.count { it.outcome == TechnicianCheckOutcome.NOT_APPLICABLE }
+        val notPerformedCount = checklist.results.count { it.outcome == TechnicianCheckOutcome.NOT_PERFORMED }
+        val isComplete = checklist.isComplete(expected)
+
+        val builder = PdfDocumentBuilder(
+            title = "CYVRA Mobile — Operator Physical Attestation Report",
+            documentId = docId,
+        )
+
+        builder.addTitle(
+            "Operator Physical Attestation Report",
+            "CYVRA Mobile Workstation — Standalone Technician Physical Inspection Certificate",
+        )
+
+        builder.addSectionHeader("1. ATTESTATION METADATA & DEVICE IDENTITY")
+        builder.addKeyValue("Attestation Document ID", docId)
+        builder.addKeyValue("Checklist Record ID", checklist.checklistId)
+        builder.addKeyValue("Linked Scan Session", scan.sessionUuid)
+        builder.addKeyValue("Pre-Scan Report Ref", scan.report.header.reportId)
+        builder.addKeyValue("Target Device Ref", opaqueRef)
+        builder.addKeyValue("Device Lifecycle ID", deviceLifecycleId)
+        val id = scan.report.deviceIdentity
+        builder.addKeyValue("Device Make / Model", "${id.manufacturer.value ?: "N/A"} ${id.model.value ?: "N/A"}")
+        builder.addKeyValue("Android OS Platform", "Android ${id.androidVersion.value ?: "N/A"} (API ${id.apiLevel.value ?: 0})")
+        builder.addKeyValue("Attesting Operator ID", operatorId.ifBlank { "unspecified-operator" })
+        builder.addKeyValue("Attested At (UTC)", checklist.completedAt ?: now.toString())
+        builder.addKeyValue("Evidence Plane", "OPERATOR_ATTESTATION (Human Physical Inspection — Optional)")
+
+        builder.addSectionHeader("2. PHYSICAL INSPECTION SUMMARY")
+        builder.addKeyValue("Total Checklist Criteria", "${expected.size} ratified physical checks")
+        builder.addKeyValue("Pass / Defect Observed", "$passedCount Pass  |  $failedCount Defect Observed")
+        builder.addKeyValue("Not Applicable / Not Performed", "$notApplicableCount N/A  |  $notPerformedCount Not Performed")
+        val overallVerdict = when {
+            !isComplete -> "INCOMPLETE (${checklist.answeredCount}/${expected.size} answered)"
+            failedCount > 0 -> "ATTESTED WITH PHYSICAL DEFECTS ($failedCount DEFECT OBSERVED)"
+            else -> "ATTESTED — ALL APPLICABLE CHECKS PASSED ($passedCount/${expected.size})"
+        }
+        builder.addKeyValue("Overall Physical Verdict", overallVerdict)
+
+        builder.addSectionHeader("3. DETAILED 14-POINT PHYSICAL INSPECTION SCHEDULE")
+        val colWidths = listOf(48f, 74f, 152f, 76f, 165f)
+        builder.addWrappedTableRow(
+            listOf("Check ID", "Domain", "Physical Criterion", "Verdict", "Technician Observation / Note"),
+            colWidths,
+            isBold = true,
+        )
+        TechnicianChecklistCatalog.all.forEach { check ->
+            val rec = byId[check.id]
+            val verdict = rec?.outcome?.name ?: "UNANSWERED"
+            val noteText = rec?.note?.takeIf { it.isNotBlank() } ?: "No defect note recorded"
+            builder.addWrappedTableRow(
+                listOf("${check.id} (${check.priority})", check.domain, check.item, verdict, noteText),
+                colWidths,
+            )
+        }
+
+        builder.addSectionHeader("4. FOUR-PLANE ATTRIBUTION & OPERATOR DECLARATION")
+        builder.addParagraph(
+            "ATTRIBUTION BOUNDARY: All physical inspection verdicts recorded above were performed directly by the named " +
+                "bench technician ($operatorId). CYVRA Mobile seals human observations strictly under OPERATOR_ATTESTATION and " +
+                "never represents physical inspection results as automated software telemetry.",
+        )
+        builder.addParagraph(
+            "DECLARATION: By sealing this record, the attesting technician confirms that the physical condition of device " +
+                "$opaqueRef (${id.manufacturer.value ?: ""} ${id.model.value ?: ""}) was inspected first-hand on the bench.",
+        )
+
+        val stampTone = when {
+            failedCount > 0 || !isComplete -> "amber"
+            else -> "emerald"
+        }
+        val stampHeadline = when {
+            !isComplete -> "PARTIAL ATTESTATION"
+            failedCount > 0 -> "ATTESTED - DEFECTS NOTED"
+            else -> "OPERATOR ATTESTED"
+        }
+        builder.addOfficialStamp(
+            bannerTitle = "OFFICIAL CYVRA ATTESTATION SEAL",
+            stampHeadline = stampHeadline,
+            lines = listOf(
+                "SCORE : $passedCount PASS / $failedCount FAIL (${expected.size} CHECKS)",
+                "BY    : ${operatorId.ifBlank { "UNSPECIFIED" }}",
+                "UTC   : ${(checklist.completedAt ?: now.toString()).take(19)}Z",
+                "REF   : $docId",
+            ),
+            tone = stampTone,
+        )
+
+        return persistPdf(
+            reportType = TYPE_OPERATOR_ATTESTATION,
+            serial = serial,
+            sessionUuid = scan.sessionUuid,
+            deviceLifecycleId = deviceLifecycleId,
+            now = now,
+            pdfBytes = builder.build(),
+        )
+    }
+
+    /**
+     * Generates the Device Closure Report PDF automatically upon post-reboot verification
+     * (either Live ADB Re-Probe or honest Operator OOBE Confirmation), consolidating
+     * pre-wipe vs. post-wipe counts, boot reason, sanitization method, and optional
+     * Operator Physical Attestation cross-reference.
+     */
+    fun writeDeviceClosurePdf(
+        serial: String,
+        deviceLifecycleId: String,
+        scan: WorkstationDiagnosticExecutionResult,
+        lifecycleResult: WorkstationSanitizationLifecycleResult?,
+        liveSnapshot: HostVerificationProvider.LivePostResetSnapshot,
+        operatorId: String,
+        checklist: TechnicianChecklistRecord? = null,
+        attestationPdfArtifact: WrittenPdfArtifact? = null,
+        assistedResetMode: String? = null,
+    ): WrittenPdfArtifact {
+        val now = Instant.now()
+        val opaqueRef = WorkstationSessionOrchestrator.opaqueDeviceRefFor(serial)
+        val cert = lifecycleResult?.finalReport
+        val execution = lifecycleResult?.executionResult
+        val verification = liveSnapshot.verificationResult
+        val isVerifiedAdb = liveSnapshot.verificationMethod == "ADB_LIVE_POST_RESET" &&
+            verification.status.name == "VERIFIED"
+        val docPrefix = if (isVerifiedAdb) "CYVRA-CLOSE" else "CYVRA-CLOSURE"
+        val docId = cert?.header?.reportId?.takeIf { it.isNotBlank() }
+            ?: "$docPrefix-${java.time.Year.now().value}-${scan.sessionUuid.take(6).uppercase()}"
+
+        val builder = PdfDocumentBuilder(
+            title = "CYVRA Mobile — Device Closure & Sanitization Verification Report",
+            documentId = docId,
+        )
+
+        builder.addTitle(
+            "Device Closure & Post-Reset Verification Report",
+            "CYVRA Mobile Workstation — End-to-End Device Lifecycle Closure Record",
+        )
+
+        builder.addSectionHeader("1. DEVICE CLOSURE METADATA")
+        builder.addKeyValue("Closure Document ID", docId)
+        builder.addKeyValue("Session UUID", scan.sessionUuid)
+        builder.addKeyValue("Target Device Ref", opaqueRef)
+        builder.addKeyValue("Device Lifecycle ID", deviceLifecycleId)
+        builder.addKeyValue("Pre-Scan Report Ref", scan.report.header.reportId)
+        val id = scan.report.deviceIdentity
+        builder.addKeyValue("Device Make / Model", "${id.manufacturer.value ?: "N/A"} ${id.model.value ?: "N/A"}")
+        builder.addKeyValue("Android OS Platform", "Android ${id.androidVersion.value ?: "N/A"} (API ${id.apiLevel.value ?: 0})")
+        builder.addKeyValue("Operator ID", operatorId.ifBlank { "unspecified-operator" })
+        builder.addKeyValue("Closed At (UTC)", now.toString())
+
+        builder.addSectionHeader("2. PRE-WIPE VS. POST-RESET VERIFICATION COMPARISON")
+        val preInv = scan.report.applicationInventory
+        val preTotalPkgs = preInv?.totalApplications?.toString() ?: "Not recorded"
+        val preThirdParty = preInv?.userThirdPartyCount?.toString() ?: "Not recorded"
+        val postTotalPkgs = verification.residualTotalPackages?.toString() ?: "Not measured (ADB off / OOBE)"
+        val postThirdParty = verification.residualThirdPartyPackages?.toString() ?: "Not measured (ADB off / OOBE)"
+        val postCyvra = verification.residualCyvraPackages?.toString() ?: "Not measured (ADB off / OOBE)"
+        val postAccounts = liveSnapshot.postAccountCount?.toString() ?: "Not measured (ADB off / OOBE)"
+        val postDoCleared = when (liveSnapshot.deviceOwnerCleared) {
+            true -> "CLEARED (0 Device Owner bindings — independent reset proof)"
+            false -> "STILL PRESENT (Review required)"
+            null -> "Not measured (ADB off / OOBE)"
+        }
+
+        val cmpWidths = listOf(175f, 155f, 185f)
+        builder.addWrappedTableRow(listOf("Verification Metric", "Pre-Wipe Baseline", "Post-Reset Observation"), cmpWidths, isBold = true)
+        builder.addWrappedTableRow(listOf("Total Installed Packages", preTotalPkgs, postTotalPkgs), cmpWidths)
+        builder.addWrappedTableRow(listOf("User 3rd-Party Packages", preThirdParty, postThirdParty), cmpWidths)
+        builder.addWrappedTableRow(listOf("CYVRA Agent Packages", "Installed (Pre-Wipe)", postCyvra), cmpWidths)
+        builder.addWrappedTableRow(listOf("Active User Accounts", "Pre-Wipe Inspected", postAccounts), cmpWidths)
+        builder.addWrappedTableRow(listOf("Device Owner Binding", "Active / Checked", postDoCleared), cmpWidths)
+        builder.addWrappedTableRow(
+            listOf("Bootloader Boot Reason", "Pre-Wipe Session", liveSnapshot.bootReason ?: "Not readable over ADB"),
+            cmpWidths,
+        )
+        builder.addWrappedTableRow(
+            listOf(
+                "System Uptime Since Reboot",
+                "Pre-Wipe Session",
+                liveSnapshot.uptimeSeconds?.let { "${it.toInt()} seconds" } ?: "Not readable over ADB",
+            ),
+            cmpWidths,
+        )
+
+        builder.addSectionHeader("3. SANITIZATION EXECUTION & POST-RESET VERDICT")
+        val methodLabel = execution?.method?.name
+            ?: assistedResetMode?.let { "ASSISTED_PLATFORM_RESET ($it)" }
+            ?: "CLEAR_PLATFORM_RESET"
+        builder.addKeyValue("Sanitization Method", methodLabel)
+        builder.addKeyValue("Execution Status", execution?.executionStatus ?: (assistedResetMode?.let { "ASSISTED_RESET_INITIATED ($it)" } ?: "COMPLETED"))
+        builder.addKeyValue("Verification Channel", liveSnapshot.verificationMethod)
+        builder.addKeyValue("Verification Verdict", verification.status.name)
+        builder.addKeyValue("Assurance Level", verification.assuranceLevel)
+        builder.addKeyValue("Setup Wizard (OOBE)", if (verification.setupWizardDetected) "CONFIRMED" else "NOT CONFIRMED")
+        builder.addKeyValue("Verification Notes", verification.notes ?: "Post-reset verification recorded.")
+
+        builder.addSectionHeader("4. OPERATOR PHYSICAL ATTESTATION (OPTIONAL)")
+        if (checklist != null) {
+            val passed = checklist.results.count { it.outcome == TechnicianCheckOutcome.PASS }
+            val failed = checklist.results.count { it.outcome == TechnicianCheckOutcome.DEFECT_OBSERVED }
+            builder.addKeyValue("Attestation Status", "COMPLETED ($passed Pass / $failed Defect of ${TechnicianChecklistCatalog.expectedCount})")
+            builder.addKeyValue("Attestation Record ID", checklist.checklistId)
+            if (attestationPdfArtifact != null) {
+                builder.addKeyValue("Separate Stamped Report", attestationPdfArtifact.fileName)
+            }
+        } else {
+            builder.addKeyValue("Attestation Status", "NOT PERFORMED (Optional — Skipped by Operator Choice)")
+        }
+
+        if (verification.limitations.isNotEmpty()) {
+            builder.addSectionHeader("5. HONEST EVIDENCE BOUNDARIES & LIMITATIONS")
+            verification.limitations.forEach { lim ->
+                builder.addParagraph("- $lim")
+            }
+        }
+
+        val stampTone = when {
+            isVerifiedAdb -> "emerald"
+            liveSnapshot.verificationMethod == "OPERATOR_OOBE_CONFIRMED" -> "navy"
+            else -> "amber"
+        }
+        val stampHeadline = when {
+            isVerifiedAdb -> "VERIFIED - DEVICE CLOSED"
+            liveSnapshot.verificationMethod == "OPERATOR_OOBE_CONFIRMED" -> "OOBE CONFIRMED - CLOSED"
+            else -> "PARTIAL - DEVICE CLOSED"
+        }
+        builder.addOfficialStamp(
+            bannerTitle = "OFFICIAL CYVRA DEVICE CLOSURE SEAL",
+            stampHeadline = stampHeadline,
+            lines = listOf(
+                "METHOD: ${liveSnapshot.verificationMethod}",
+                "STATUS: ${verification.status.name}",
+                "BY    : ${operatorId.ifBlank { "UNSPECIFIED" }}",
+                "UTC   : ${now.toString().take(19)}Z",
+            ),
+            tone = stampTone,
+        )
+
+        return persistPdf(
+            reportType = TYPE_DEVICE_CLOSURE,
+            serial = serial,
+            sessionUuid = scan.sessionUuid,
             deviceLifecycleId = deviceLifecycleId,
             now = now,
             pdfBytes = builder.build(),
