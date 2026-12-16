@@ -24,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 @Serializable
 data class AgentNativeTelemetry(
     val schemaVersion: String = "cyvra.agent.assessment.v2",
-    val agentVersion: String = "2.2.3",
+    val agentVersion: String = "2.3.0",
     val deviceLifecycleId: String? = null,
     val sessionUuid: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
@@ -89,7 +89,7 @@ class HostAgentDeploymentOrchestrator(
 ) {
     companion object {
         const val AGENT_PACKAGE = "com.cyvra.sanitization"
-        const val TARGET_VERSION = "2.2.3"
+        const val TARGET_VERSION = "2.3.0"
         const val ASSESSMENT_DEVICE_PATH = "/data/local/tmp/cyvra-agent-assessment.json"
 
         /**

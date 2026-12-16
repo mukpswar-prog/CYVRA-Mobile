@@ -9,6 +9,14 @@ import {
   type AttestationSlotItem,
   type ChecklistCheck,
 } from "./attestation/OperatorAttestationScreen";
+import {
+  SanitizationOemScreen,
+  type AssistedResetData,
+  type ClosureReportData,
+  type PostRebootWatchData,
+  type SanitizationSlotItem,
+  type SanitizePrereqData,
+} from "./sanitization/SanitizationOemScreen";
 import cyvoriqLogo from "./assets/cyvoriq-solutions.png";
 import { LedgerScreen } from "./ledger/LedgerScreen";
 import type { LedgerReadResult } from "./ledger/parseLedger";
@@ -199,13 +207,6 @@ type StageRecord = {
 
 type SanitizeStage = "start" | "authorize" | "confirm" | "execute";
 
-const SANITIZE_COMMANDS: Record<SanitizeStage, string> = {
-  start: "SANITIZE_START",
-  authorize: "SANITIZE_AUTHORIZE",
-  confirm: "SANITIZE_CONFIRM",
-  execute: "SANITIZE_EXECUTE",
-};
-
 const EMPTY_SANITIZE: Record<SanitizeStage, HostEnvelope | null> = {
   start: null,
   authorize: null,
@@ -255,34 +256,8 @@ type UpdateInstallResult = {
   message: string;
 };
 
-type SanitizePrereqState = {
-  serial: string;
-  manufacturer: string;
-  model: string;
-  androidVersion: string;
-  apiLevel: number;
-  oemSkin: string;
-  agentInstalled: boolean;
-  agentVersion: string | null;
-  deviceOwnerActive: boolean;
-  deviceAdminActive: boolean;
-  accountCount: number;
-  accountProviders: string[];
-  secondaryUserCount: number;
-  canAutoProvisionDeviceOwner: boolean;
-  silentWipeReady: boolean;
-  assistedResetAvailable: boolean;
-  blockers: string[];
-  oemGuidance: string[];
-};
-
-type AssistedResetResult = {
-  initiated: boolean;
-  mode: string;
-  status: string;
-  message: string;
-  nextSteps: string[];
-};
+type SanitizePrereqState = SanitizePrereqData;
+type AssistedResetResult = AssistedResetData;
 
 type StepKey = "connect" | "scan" | "inventory" | "sanitize" | "checklist" | "export";
 
@@ -524,23 +499,41 @@ function overallFor(
     return "Scanning";
   }
 
-  if (stages.some((stage) => stage.tone === "in-progress")) {
+  // Operator Physical Attestation (`verify`) is strictly OPTIONAL — pending verification
+  // must NEVER prevent a sanitized & closure-verified device from reaching `Completed`.
+  const evaluatedStages = stages.filter(
+    (stage) => stage.key !== "verify" || stage.tone !== "pending",
+  );
+
+  if (evaluatedStages.some((stage) => stage.tone === "in-progress")) {
     return "In progress";
   }
 
-  if (stages.some((stage) => stage.tone === "failed")) {
+  if (evaluatedStages.some((stage) => stage.tone === "failed")) {
     return "Failed";
   }
 
-  if (stages.some((stage) => stage.tone === "blocked")) {
+  if (evaluatedStages.some((stage) => stage.tone === "blocked")) {
     return "Blocked";
   }
 
-  if (stages.some((stage) => stage.tone === "partial")) {
+  // When sanitization & post-reset closure are fully completed, Android non-root S1
+  // FILTERED inventory provenance must not hold a closed device back from `Completed`.
+  const sanitizeDone = toneOf("sanitize") === "completed";
+  const downloadDone = toneOf("download") === "completed";
+  const scanDoneOrPartial = toneOf("scan") === "completed" || toneOf("scan") === "partial";
+  const appsDoneOrPartial =
+    toneOf("applications") === "completed" || toneOf("applications") === "partial";
+  const connectDone = toneOf("connect") === "completed";
+  if (connectDone && scanDoneOrPartial && appsDoneOrPartial && sanitizeDone && downloadDone) {
+    return "Completed";
+  }
+
+  if (evaluatedStages.some((stage) => stage.tone === "partial")) {
     return "Partial";
   }
 
-  if (stages.every((stage) => stage.tone === "completed")) {
+  if (evaluatedStages.every((stage) => stage.tone === "completed")) {
     return "Completed";
   }
 
@@ -917,7 +910,7 @@ function SerialProvenance({
  * nothing else. Neither view is gated on the other - an operator may open the
  * ledger or attestation mid-scan and come back to find the scan exactly where it was.
  */
-type ScreenKey = "workflow" | "ledger" | "attestation";
+type ScreenKey = "workflow" | "sanitize" | "attestation" | "ledger";
 
 /**
  * The old `deviceView()` sentence-builder lived here and turned the Host's
@@ -953,7 +946,6 @@ function App() {
   const [serial, setSerial] = useState("");
   const activeSerialRef = useRef("");
   activeSerialRef.current = serial;
-  const sanitizeSectionRef = useRef<HTMLElement | null>(null);
   const [serialFromHost, setSerialFromHost] = useState(false);
   const [operatorId, setOperatorId] = useState("");
 
@@ -972,9 +964,21 @@ function App() {
   /** Selected slot index on the dedicated 50-slot Operator Attestation screen. */
   const [attestationSlotIndex, setAttestationSlotIndex] = useState<number>(0);
 
-  /** In-progress checklist answers keyed by slot label (e.g. "CYVRA.01"). */
+  /** Selected slot index on the dedicated 50-slot Sanitization & Multi-OEM screen. */
+  const [sanitizeSlotIndex, setSanitizeSlotIndex] = useState<number>(0);
+
+  /** In-progress checklist answers and technician notes keyed by slot label (e.g. "CYVRA.01"). */
   const [slotChecklistAnswers, setSlotChecklistAnswers] = useState<
     Record<string, Record<string, string>>
+  >({});
+  const [slotChecklistNotes, setSlotChecklistNotes] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [attestationPdfBySerial, setAttestationPdfBySerial] = useState<
+    Record<string, { pdfPath: string; fileName: string; sha256: string }>
+  >({});
+  const [exportingAttestationBySerial, setExportingAttestationBySerial] = useState<
+    Record<string, boolean>
   >({});
 
   // Synchronize operatorId with activeOperatorId if operatorId is not set
@@ -1065,10 +1069,39 @@ function App() {
    * is presentation hygiene only: on the wire the Host still enforces the
    * authoritative serial-when-present rule whatever this state says.
    */
+  /** Per-serial Multi-OEM readiness, post-reboot watcher, and closure state (zero cross-device bleed). */
+  const [prereqBySerial, setPrereqBySerial] = useState<Record<string, SanitizePrereqState>>({});
+  const [prereqBusyBySerial, setPrereqBusyBySerial] = useState<Record<string, string>>({});
+  const [prereqNoticeBySerial, setPrereqNoticeBySerial] = useState<Record<string, string>>({});
+  const [assistedResetBySerial, setAssistedResetBySerial] = useState<
+    Record<string, AssistedResetResult>
+  >({});
+  const [rebootWatchBySerial, setRebootWatchBySerial] = useState<
+    Record<string, PostRebootWatchData>
+  >({});
+  const rebootWatchRef = useRef<Record<string, PostRebootWatchData>>({});
+  rebootWatchRef.current = rebootWatchBySerial;
+  const [closureBySerial, setClosureBySerial] = useState<Record<string, ClosureReportData>>({});
+  const [liveWatcherBySerial, setLiveWatcherBySerial] = useState<Record<string, boolean>>({});
+  const [lastBlockReasonsBySerial, setLastBlockReasonsBySerial] = useState<
+    Record<string, string[]>
+  >({});
+  const [lastExecStatusBySerial, setLastExecStatusBySerial] = useState<
+    Record<string, string | null>
+  >({});
+  const pollInFlightRef = useRef(false);
+
   useEffect(() => {
     const trimmed = serial.trim();
     const activeDevice = connectedDevices.find((device) => device.serial === trimmed);
+    const activeWatch = trimmed ? rebootWatchRef.current[trimmed] : undefined;
+    const isRebootingForSanitize =
+      activeWatch !== undefined && activeWatch.phase !== "idle" && activeWatch.phase !== "verified";
     if (trimmed && (!activeDevice || activeDevice.state === "disconnected")) {
+      // Preserve scan/sanitize envelopes while a device is rebooting after wipe!
+      if (isRebootingForSanitize) {
+        return;
+      }
       setLastScanSerial(null);
       setScan(null);
       setInventory(null);
@@ -1137,12 +1170,6 @@ function App() {
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
-
-  /** Multi-OEM Sanitization readiness & Universal Assisted Reset state. */
-  const [sanitizePrereq, setSanitizePrereq] = useState<SanitizePrereqState | null>(null);
-  const [prereqBusy, setPrereqBusy] = useState<string | null>(null);
-  const [prereqNotice, setPrereqNotice] = useState<string | null>(null);
-  const [assistedResetResult, setAssistedResetResult] = useState<AssistedResetResult | null>(null);
 
   const handleCheckForUpdates = useCallback(async (manual = false) => {
     setUpdateChecking(true);
@@ -1252,8 +1279,9 @@ function App() {
 
       if (targetSerial) {
         setBusyBySerial((current) => ({ ...current, [targetSerial]: command }));
+      } else {
+        setBusy(command);
       }
-      setBusy(command);
       setBridgeError(null);
 
       try {
@@ -1273,8 +1301,9 @@ function App() {
             delete next[targetSerial];
             return next;
           });
+        } else {
+          setBusy(null);
         }
-        setBusy(null);
       }
     },
     [],
@@ -1335,6 +1364,10 @@ function App() {
    */
   const refreshDevices = useCallback(
     async (showSkeleton = false): Promise<ConnectedDevice[] | null> => {
+      if (pollInFlightRef.current && !showSkeleton) {
+        return null;
+      }
+      pollInFlightRef.current = true;
       if (showSkeleton) {
         setDevicesLoading(true);
       }
@@ -1351,7 +1384,7 @@ function App() {
           setDevicesError(
             envelope.error?.message ??
               "The workstation engine could not list the connected phones.",
-            );
+          );
           return null;
         }
 
@@ -1371,6 +1404,7 @@ function App() {
         setDevicesError(String(error));
         return null;
       } finally {
+        pollInFlightRef.current = false;
         setDevicesLoading(false);
       }
     },
@@ -1848,92 +1882,6 @@ function App() {
         });
   };
 
-  const runSanitize = async (stage: SanitizeStage, targetSerial?: string) => {
-    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
-    if (targetSerial) {
-      setSerial(target);
-      setSerialFromHost(true);
-    }
-    const currentSanitize = (target && deviceEnvelopes[target]?.sanitize) || sanitize;
-    let payload: Record<string, unknown> = target ? { serial: target } : {};
-
-    if (stage === "authorize") {
-      payload = { ...payload, acknowledged: true };
-    }
-
-    if (stage === "confirm") {
-      const phrase = readString(payloadOf(currentSanitize.start), "step2PhraseRequired");
-
-      if (!phrase) {
-        setBridgeError("SANITIZE_CONFIRM: SANITIZE_START did not issue a confirmation phrase");
-        return;
-      }
-
-      payload = { ...payload, confirmationPhrase: phrase };
-    }
-
-    patchRow(target, { phase: "sanitize", status: "In progress", reason: "" });
-    patchStage(target, "sanitize", {
-      tone: "in-progress",
-      note: "The workstation is working through the purge guide for this phone.",
-      at: clockNow(),
-    });
-
-    const envelope = await send(SANITIZE_COMMANDS[stage], payload);
-    const nextSanitize = { ...currentSanitize, [stage]: envelope };
-    setSanitize(nextSanitize);
-    patchDeviceEnvelope(target, { sanitize: nextSanitize });
-
-    const accepted = envelope?.status === "OK";
-
-    patchRow(target, {
-      // The guide stays the phone's live situation until a new scan replaces it.
-      phase: accepted ? "sanitize" : "idle",
-      status: accepted ? "Ok" : "Failed",
-      reason: envelopeReason(envelope, "The purge guide recorded this step."),
-    });
-
-    // Governance, not the operator, decides this stage's colour. An execution
-    // whose status means "no wipe took place" is BLOCKED and is recorded as
-    // blocked against this phone - never completed, whatever the guide did.
-    const outcomeStatus =
-      stage === "execute" ? readString(payloadOf(envelope), "executionStatus") : null;
-    const governanceBlocked =
-      outcomeStatus !== null && BLOCKED_EXECUTION_STATUSES.includes(outcomeStatus);
-
-    if (governanceBlocked) {
-      patchStage(target, "sanitize", {
-        tone: "blocked",
-        note:
-          outcomeStatus === "TRIGGER_OUTCOME_INDETERMINATE"
-            ? "No wipe is confirmed for this phone. The outcome is unsettled and is not reported as done."
-            : "Blocked: this build does not perform the purge, so no sanitization has occurred.",
-        at: clockNow(),
-      });
-    } else if (stage === "execute" && accepted) {
-      patchStage(target, "sanitize", {
-        tone: "partial",
-        note:
-          "The trigger was issued for this phone. Completion is established only by post-reset verification, not by this step.",
-        at: clockNow(),
-      });
-    } else if (accepted) {
-      // A guide step was recorded. That is progress through the guide and
-      // nothing more - it is never a sanitization of the phone.
-      patchStage(target, "sanitize", {
-        tone: "in-progress",
-        note: "A purge-guide step was recorded for this phone. Nothing has been erased.",
-        at: clockNow(),
-      });
-    } else {
-      patchStage(target, "sanitize", {
-        tone: "failed",
-        note: envelopeReason(envelope, "The workstation refused this purge-guide step."),
-        at: clockNow(),
-      });
-    }
-  };
-
   /**
    * Per-device deliberate sanitization approval (`SANITIZE_CONFIRM` button).
    *
@@ -1942,25 +1890,222 @@ function App() {
    * (including internal post-wipe verification, Sanitization Audit Report PDF in
    * `Downloads/CYVRA/`, and device session disconnect).
    */
+  const setSerialPrereqBusy = useCallback((target: string, val: string | null) => {
+    setPrereqBusyBySerial((prev) => {
+      const next = { ...prev };
+      if (val === null) delete next[target];
+      else next[target] = val;
+      return next;
+    });
+  }, []);
+
+  const setSerialPrereqNotice = useCallback((target: string, msg: string | null) => {
+    setPrereqNoticeBySerial((prev) => {
+      const next = { ...prev };
+      if (msg === null) delete next[target];
+      else next[target] = msg;
+      return next;
+    });
+  }, []);
+
+  const checkSanitizePrerequisites = useCallback(
+    async (targetSerial?: string, silent = false): Promise<SanitizePrereqState | null> => {
+      const target = (targetSerial ?? lastScanSerial ?? serial).trim();
+      if (!target) {
+        return null;
+      }
+      if (!silent) {
+        setSerialPrereqBusy(target, "CHECK");
+        setSerialPrereqNotice(target, null);
+      }
+      try {
+        const envelope = await send("SANITIZE_CHECK_PREREQUISITES", { serial: target });
+        const p = payloadOf(envelope);
+        if (envelope?.status === "OK" && p) {
+          const parsed: SanitizePrereqState = {
+            serial: readString(p, "serial") ?? target,
+            manufacturer: readString(p, "manufacturer") ?? "Unknown",
+            model: readString(p, "model") ?? "Unknown",
+            androidVersion: readString(p, "androidVersion") ?? "Unknown",
+            apiLevel: readCount(p, "apiLevel") ?? 0,
+            oemSkin: readString(p, "oemSkin") ?? "Android",
+            agentInstalled: readBoolean(p, "agentInstalled") ?? false,
+            agentVersion: readString(p, "agentVersion"),
+            deviceOwnerActive: readBoolean(p, "deviceOwnerActive") ?? false,
+            deviceAdminActive: readBoolean(p, "deviceAdminActive") ?? false,
+            accountCount: readCount(p, "accountCount") ?? 0,
+            accountProviders: readList(p, "accountProviders"),
+            frpAccountCount: readCount(p, "frpAccountCount") ?? (readCount(p, "accountCount") ?? 0),
+            frpAccountProviders: readList(p, "frpAccountProviders"),
+            thirdPartyAccountCount: readCount(p, "thirdPartyAccountCount") ?? 0,
+            thirdPartyAccountProviders: readList(p, "thirdPartyAccountProviders"),
+            secondaryUserCount: readCount(p, "secondaryUserCount") ?? 0,
+            canAutoProvisionDeviceOwner: readBoolean(p, "canAutoProvisionDeviceOwner") ?? false,
+            silentWipeReady: readBoolean(p, "silentWipeReady") ?? false,
+            assistedResetAvailable: readBoolean(p, "assistedResetAvailable") ?? true,
+            blockers: readList(p, "blockers"),
+            oemGuidance: readList(p, "oemGuidance"),
+            lastDpmError: readString(p, "lastDpmError"),
+          };
+          setPrereqBySerial((prev) => ({ ...prev, [target]: parsed }));
+          return parsed;
+        } else if (!silent) {
+          setSerialPrereqNotice(
+            target,
+            envelopeReason(envelope, "Could not inspect device sanitization readiness."),
+          );
+        }
+        return null;
+      } finally {
+        if (!silent) {
+          setSerialPrereqBusy(target, null);
+        }
+      }
+    },
+    [lastScanSerial, serial, send, setSerialPrereqBusy, setSerialPrereqNotice],
+  );
+
+  const runLivePostResetVerify = useCallback(
+    async (targetSerial: string, operatorOobeConfirmed = false) => {
+      const target = targetSerial.trim();
+      if (!target) return;
+      const effOp = activeOperatorId.trim() || operatorId.trim();
+
+      setRebootWatchBySerial((prev) => ({
+        ...prev,
+        [target]: {
+          phase: "verifying",
+          triggeredAtMs: prev[target]?.triggeredAtMs ?? Date.now(),
+          mode: prev[target]?.mode ?? "SILENT_WIPE",
+          statusMessage: operatorOobeConfirmed
+            ? "Recording Operator OOBE Confirmation and generating Device Closure Report..."
+            : "Phone reconnected — running live post-reset ADB verification and generating Device Closure Report...",
+        },
+      }));
+      patchStage(target, "sanitize", {
+        tone: "in-progress",
+        note: operatorOobeConfirmed
+          ? "Recording OOBE confirmation and writing Device Closure Report..."
+          : "Phone reconnected — running automated post-reset verification...",
+        at: clockNow(),
+      });
+
+      const envelope = await send("SANITIZE_VERIFY", {
+        serial: target,
+        liveReprobe: !operatorOobeConfirmed,
+        operatorOobeConfirmed,
+        ...(effOp ? { operatorId: effOp } : {}),
+      });
+      const p = payloadOf(envelope);
+      if (envelope?.status === "OK" && p) {
+        const verificationMethod = readString(p, "verificationMethod") ?? "ADB_LIVE_POST_RESET";
+        const status = readString(p, "status") ?? "VERIFIED";
+        const closurePdfPath = readString(p, "closurePdfPath") ?? readString(p, "pdfPath");
+        const closurePdfFileName = readString(p, "closurePdfFileName") ?? readString(p, "pdfFileName");
+        const closurePdfSha256 = readString(p, "closurePdfSha256") ?? readString(p, "pdfSha256");
+        const sessionClosed = readBoolean(p, "sessionClosed") === true;
+
+        if (sessionClosed) {
+          const closureData: ClosureReportData = {
+            status,
+            verificationMethod,
+            bootReason: readString(p, "bootReason"),
+            uptimeSeconds: readCount(p, "uptimeSeconds"),
+            postAccountCount: readCount(p, "postAccountCount"),
+            deviceOwnerCleared: readBoolean(p, "deviceOwnerCleared"),
+            residualTotalPackages: readCount(p, "residualTotalPackages"),
+            residualThirdPartyPackages: readCount(p, "residualThirdPartyPackages"),
+            residualCyvraPackages: readCount(p, "residualCyvraPackages"),
+            notes: readString(p, "notes") ?? "Post-reset verification completed.",
+            closurePdfPath,
+            closurePdfFileName,
+            closurePdfSha256,
+            attestationIncluded: readBoolean(p, "attestationIncluded") === true,
+          };
+          setClosureBySerial((prev) => ({ ...prev, [target]: closureData }));
+          setRebootWatchBySerial((prev) => ({
+            ...prev,
+            [target]: {
+              phase: "verified",
+              triggeredAtMs: prev[target]?.triggeredAtMs ?? Date.now(),
+              mode: prev[target]?.mode ?? "SILENT_WIPE",
+              statusMessage: closurePdfFileName
+                ? `Device Closure Report saved automatically: ${closurePdfFileName}`
+                : "Post-reset verification complete and device closed.",
+            },
+          }));
+          patchStage(target, "sanitize", {
+            tone: "completed",
+            note:
+              verificationMethod === "OPERATOR_OOBE_CONFIRMED"
+                ? "Post-reset Setup Wizard (OOBE) confirmed and Device Closure Report saved."
+                : `Automated post-reset ADB verification passed (${status}). Device Closure Report saved.`,
+            at: clockNow(),
+          });
+          patchStage(target, "download", {
+            tone: "completed",
+            note: closurePdfFileName
+              ? `Device Closure Report saved (${closurePdfFileName}).`
+              : "Device Closure Report saved to Downloads/CYVRA.",
+            at: clockNow(),
+          });
+          patchRow(target, {
+            phase: "exported",
+            status: "Ok",
+            reason: closurePdfFileName
+              ? `Device closed — ${closurePdfFileName} saved to Downloads/CYVRA.`
+              : "Device post-reset verification completed and closure report saved.",
+            exportedOk: true,
+          });
+        } else {
+          setRebootWatchBySerial((prev) => ({
+            ...prev,
+            [target]: {
+              phase: "oobe_prompt",
+              triggeredAtMs: prev[target]?.triggeredAtMs ?? Date.now(),
+              mode: prev[target]?.mode ?? "SILENT_WIPE",
+              statusMessage:
+                "Phone is not reachable over ADB yet. Re-enable USB Debugging for automated ADB verification, or confirm Setup Wizard (OOBE) reached.",
+            },
+          }));
+          patchStage(target, "sanitize", {
+            tone: "in-progress",
+            note: "Awaiting post-reset ADB reconnection or Operator OOBE confirmation.",
+            at: clockNow(),
+          });
+        }
+      } else {
+        setRebootWatchBySerial((prev) => ({
+          ...prev,
+          [target]: {
+            phase: "oobe_prompt",
+            triggeredAtMs: prev[target]?.triggeredAtMs ?? Date.now(),
+            mode: prev[target]?.mode ?? "SILENT_WIPE",
+            statusMessage: envelopeReason(envelope, "Post-reset verification could not run yet."),
+          },
+        }));
+      }
+    },
+    [activeOperatorId, operatorId, send, patchStage, patchRow],
+  );
+
   const runConsolidatedSanitizeConfirm = async (targetSerial?: string) => {
     const target = (targetSerial ?? lastScanSerial ?? serial).trim();
     if (!target) {
       return;
     }
-    if (targetSerial) {
-      setSerial(target);
-      setSerialFromHost(true);
-    }
 
     patchRow(target, { phase: "sanitize", status: "In progress", reason: "" });
     patchStage(target, "sanitize", {
       tone: "in-progress",
-      note: "Authorizing and verifying consolidated sanitization for this phone.",
+      note: "Authorizing and executing zero-touch sanitization for this phone.",
       at: clockNow(),
     });
+    setLastBlockReasonsBySerial((prev) => ({ ...prev, [target]: [] }));
+    setLastExecStatusBySerial((prev) => ({ ...prev, [target]: null }));
 
-    const currentSanitize = deviceEnvelopes[target]?.sanitize ?? sanitize;
-    const effOp = (activeOperatorId.trim() || operatorId.trim());
+    const currentSanitize = deviceEnvelopesRef.current[target]?.sanitize ?? EMPTY_SANITIZE;
+    const effOp = activeOperatorId.trim() || operatorId.trim();
     let startEnv = currentSanitize.start;
     if (!startEnv || startEnv.status !== "OK") {
       startEnv = await send("SANITIZE_START", {
@@ -1972,7 +2117,9 @@ function App() {
     const startPhrase = readString(payloadOf(startEnv), "step2PhraseRequired");
     if (!startEnv || startEnv.status !== "OK" || !startPhrase) {
       const nextSanitize = { ...currentSanitize, start: startEnv };
-      setSanitize(nextSanitize);
+      if (activeSerialRef.current.trim() === target) {
+        setSanitize(nextSanitize);
+      }
       patchDeviceEnvelope(target, { sanitize: nextSanitize });
       patchRow(target, {
         phase: "idle",
@@ -2001,21 +2148,32 @@ function App() {
       confirm: authorizeEnv,
       execute: authorizeEnv,
     };
-    setSanitize(nextSanitize);
+    if (activeSerialRef.current.trim() === target) {
+      setSanitize(nextSanitize);
+    }
     patchDeviceEnvelope(target, { sanitize: nextSanitize });
 
     const accepted = authorizeEnv?.status === "OK";
-    const outcomeStatus = readString(payloadOf(authorizeEnv), "executionStatus");
-    const pdfPath = readString(payloadOf(authorizeEnv), "pdfPath");
+    const p = payloadOf(authorizeEnv);
+    const outcomeStatus = readString(p, "executionStatus");
+    const pdfPath = readString(p, "pdfPath");
+    const awaitingReboot = readBoolean(p, "awaitingPostRebootVerification") === true;
+    const blockReasons = readList(p, "blockReasons");
+    const wipeTriggeredIndeterminate = outcomeStatus === "TRIGGER_OUTCOME_INDETERMINATE";
     const governanceBlocked =
-      outcomeStatus !== null && BLOCKED_EXECUTION_STATUSES.includes(outcomeStatus);
+      outcomeStatus !== null &&
+      BLOCKED_EXECUTION_STATUSES.includes(outcomeStatus) &&
+      !wipeTriggeredIndeterminate;
+
+    setLastExecStatusBySerial((prev) => ({ ...prev, [target]: outcomeStatus }));
+    setLastBlockReasonsBySerial((prev) => ({ ...prev, [target]: blockReasons }));
 
     patchRow(target, {
       phase: accepted ? "sanitize" : "idle",
       status: accepted ? "Ok" : "Failed",
       reason: pdfPath
         ? `Sanitization audit report written to ${pdfPath}`
-        : envelopeReason(authorizeEnv, "Consolidated sanitization finished."),
+        : envelopeReason(authorizeEnv, "Zero-touch sanitization processed."),
       exportedOk: Boolean(pdfPath),
     });
 
@@ -2028,17 +2186,26 @@ function App() {
     } else if (governanceBlocked) {
       patchStage(target, "sanitize", {
         tone: "blocked",
-        note:
-          outcomeStatus === "TRIGGER_OUTCOME_INDETERMINATE"
-            ? "No wipe is confirmed for this phone. Outcome unsettled."
-            : "Silent wipe blocked (Device Owner / account prerequisite). Use Multi-OEM Readiness or Assisted Reset below.",
+        note: "Action required (FRP account / OEM prerequisite). Open Sanitization & OEM tab — session preserved for retry.",
         at: clockNow(),
       });
-      setActiveStep("sanitize");
       void checkSanitizePrerequisites(target);
-      window.setTimeout(() => {
-        sanitizeSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 120);
+    } else if (awaitingReboot || wipeTriggeredIndeterminate || outcomeStatus === "TRIGGERED_AGENT_BASED_REBOOT_PENDING") {
+      setRebootWatchBySerial((prev) => ({
+        ...prev,
+        [target]: {
+          phase: "awaiting_disconnect",
+          triggeredAtMs: Date.now(),
+          mode: "SILENT_WIPE",
+          statusMessage:
+            "Zero-touch wipe command delivered! Watching for phone reboot and automatic post-reset verification...",
+        },
+      }));
+      patchStage(target, "sanitize", {
+        tone: "in-progress",
+        note: "Zero-touch wipe triggered — waiting for reboot & automatic Device Closure Report.",
+        at: clockNow(),
+      });
     } else {
       patchStage(target, "sanitize", {
         tone: "completed",
@@ -2049,54 +2216,14 @@ function App() {
     void loadLicense();
   };
 
-  const checkSanitizePrerequisites = async (targetSerial?: string) => {
-    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
-    if (!target) {
-      setPrereqNotice("Connect and select a device before checking sanitization readiness.");
-      return;
-    }
-    setPrereqBusy("CHECK");
-    setPrereqNotice(null);
-    try {
-      const envelope = await send("SANITIZE_CHECK_PREREQUISITES", { serial: target });
-      const p = payloadOf(envelope);
-      if (envelope?.status === "OK" && p) {
-        setSanitizePrereq({
-          serial: readString(p, "serial") ?? target,
-          manufacturer: readString(p, "manufacturer") ?? "Unknown",
-          model: readString(p, "model") ?? "Unknown",
-          androidVersion: readString(p, "androidVersion") ?? "Unknown",
-          apiLevel: readCount(p, "apiLevel") ?? 0,
-          oemSkin: readString(p, "oemSkin") ?? "Android",
-          agentInstalled: readBoolean(p, "agentInstalled") ?? false,
-          agentVersion: readString(p, "agentVersion"),
-          deviceOwnerActive: readBoolean(p, "deviceOwnerActive") ?? false,
-          deviceAdminActive: readBoolean(p, "deviceAdminActive") ?? false,
-          accountCount: readCount(p, "accountCount") ?? 0,
-          accountProviders: readList(p, "accountProviders"),
-          secondaryUserCount: readCount(p, "secondaryUserCount") ?? 0,
-          canAutoProvisionDeviceOwner: readBoolean(p, "canAutoProvisionDeviceOwner") ?? false,
-          silentWipeReady: readBoolean(p, "silentWipeReady") ?? false,
-          assistedResetAvailable: readBoolean(p, "assistedResetAvailable") ?? true,
-          blockers: readList(p, "blockers"),
-          oemGuidance: readList(p, "oemGuidance"),
-        });
-      } else {
-        setPrereqNotice(envelopeReason(envelope, "Could not inspect device sanitization readiness."));
-      }
-    } finally {
-      setPrereqBusy(null);
-    }
-  };
-
   const handleOpenDeviceSettings = async (
     targetScreen: "ACCOUNTS" | "USERS" | "DEVELOPER" | "FACTORY_RESET",
     targetSerial?: string,
   ) => {
     const target = (targetSerial ?? lastScanSerial ?? serial).trim();
     if (!target) return;
-    setPrereqBusy(`SETTINGS_${targetScreen}`);
-    setPrereqNotice(null);
+    setSerialPrereqBusy(target, `SETTINGS_${targetScreen}`);
+    setSerialPrereqNotice(target, null);
     try {
       const envelope = await send("SANITIZE_OPEN_DEVICE_SETTINGS", {
         serial: target,
@@ -2104,33 +2231,51 @@ function App() {
       });
       const p = payloadOf(envelope);
       if (envelope?.status === "OK" && p) {
-        setPrereqNotice(readString(p, "message") ?? `Opened ${targetScreen} on device.`);
+        setSerialPrereqNotice(target, readString(p, "message") ?? `Opened ${targetScreen} on device.`);
+        if (targetScreen === "ACCOUNTS") {
+          setLiveWatcherBySerial((prev) => ({ ...prev, [target]: true }));
+        }
       } else {
-        setPrereqNotice(envelopeReason(envelope, `Could not open ${targetScreen} on device.`));
+        setSerialPrereqNotice(
+          target,
+          envelopeReason(envelope, `Could not open ${targetScreen} on device.`),
+        );
       }
     } finally {
-      setPrereqBusy(null);
+      setSerialPrereqBusy(target, null);
     }
   };
 
-  const handleProvisionDeviceOwner = async (targetSerial?: string) => {
-    const target = (targetSerial ?? lastScanSerial ?? serial).trim();
-    if (!target) return;
-    setPrereqBusy("PROVISION_DO");
-    setPrereqNotice(null);
-    try {
-      const envelope = await send("SANITIZE_PROVISION_DEVICE_OWNER", { serial: target });
-      const p = payloadOf(envelope);
-      if (envelope?.status === "OK" && p) {
-        setPrereqNotice(readString(p, "message") ?? "Device Owner provisioning attempted.");
-        await checkSanitizePrerequisites(target);
-      } else {
-        setPrereqNotice(envelopeReason(envelope, "Device Owner provisioning failed."));
+  const handleProvisionDeviceOwner = useCallback(
+    async (targetSerial?: string) => {
+      const target = (targetSerial ?? lastScanSerial ?? serial).trim();
+      if (!target) return;
+      setSerialPrereqBusy(target, "PROVISION_DO");
+      setSerialPrereqNotice(target, null);
+      try {
+        const envelope = await send("SANITIZE_PROVISION_DEVICE_OWNER", {
+          serial: target,
+          clearThirdPartyAccounts: true,
+        });
+        const p = payloadOf(envelope);
+        if (envelope?.status === "OK" && p) {
+          setSerialPrereqNotice(
+            target,
+            readString(p, "message") ?? "Device Owner provisioning attempted.",
+          );
+          await checkSanitizePrerequisites(target);
+        } else {
+          setSerialPrereqNotice(
+            target,
+            envelopeReason(envelope, "Device Owner provisioning failed."),
+          );
+        }
+      } finally {
+        setSerialPrereqBusy(target, null);
       }
-    } finally {
-      setPrereqBusy(null);
-    }
-  };
+    },
+    [lastScanSerial, serial, send, setSerialPrereqBusy, setSerialPrereqNotice, checkSanitizePrerequisites],
+  );
 
   const handleAssistedReset = async (
     mode: "SETTINGS_UI" | "RECOVERY_REBOOT",
@@ -2138,8 +2283,8 @@ function App() {
   ) => {
     const target = (targetSerial ?? lastScanSerial ?? serial).trim();
     if (!target) return;
-    setPrereqBusy(`ASSISTED_${mode}`);
-    setPrereqNotice(null);
+    setSerialPrereqBusy(target, `ASSISTED_${mode}`);
+    setSerialPrereqNotice(target, null);
     try {
       const envelope = await send("SANITIZE_ASSISTED_RESET", { serial: target, mode });
       const p = payloadOf(envelope);
@@ -2151,20 +2296,207 @@ function App() {
           message: readString(p, "message") ?? "Assisted reset initiated on device.",
           nextSteps: readList(p, "nextSteps"),
         };
-        setAssistedResetResult(res);
-        setPrereqNotice(res.message);
+        setAssistedResetBySerial((prev) => ({ ...prev, [target]: res }));
+        setSerialPrereqNotice(target, res.message);
+        if (res.initiated) {
+          setRebootWatchBySerial((prev) => ({
+            ...prev,
+            [target]: {
+              phase: mode === "RECOVERY_REBOOT" ? "rebooting" : "awaiting_disconnect",
+              triggeredAtMs: Date.now(),
+              mode: "ASSISTED_RESET",
+              statusMessage: res.message,
+            },
+          }));
+        }
         patchStage(target, "sanitize", {
           tone: res.initiated ? "in-progress" : "blocked",
           note: res.message,
           at: clockNow(),
         });
       } else {
-        setPrereqNotice(envelopeReason(envelope, "Could not launch assisted platform reset."));
+        setSerialPrereqNotice(
+          target,
+          envelopeReason(envelope, "Could not launch assisted platform reset."),
+        );
       }
     } finally {
-      setPrereqBusy(null);
+      setSerialPrereqBusy(target, null);
     }
   };
+
+  const handleDownloadClosureReport = async (targetSerial: string) => {
+    const target = targetSerial.trim();
+    if (!target) return;
+    const envelope = await send("EXPORT_REPORT", {
+      serial: target,
+      reportType: "DEVICE_CLOSURE_REPORT",
+    });
+    const p = payloadOf(envelope);
+    if (envelope?.status === "OK" && p) {
+      const path = readString(p, "closurePdfPath") ?? readString(p, "pdfPath");
+      const fileName = readString(p, "closurePdfFileName") ?? readString(p, "pdfFileName");
+      const sha = readString(p, "closurePdfSha256") ?? readString(p, "pdfSha256");
+      setClosureBySerial((prev) => {
+        const cur = prev[target];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [target]: {
+            ...cur,
+            closurePdfPath: path ?? cur.closurePdfPath,
+            closurePdfFileName: fileName ?? cur.closurePdfFileName,
+            closurePdfSha256: sha ?? cur.closurePdfSha256,
+          },
+        };
+      });
+    }
+  };
+
+  const handleDownloadAttestationPdf = async (targetSerial: string) => {
+    const target = targetSerial.trim();
+    if (!target) return;
+    const effOp = activeOperatorId.trim() || operatorId.trim();
+    setExportingAttestationBySerial((prev) => ({ ...prev, [target]: true }));
+    try {
+      const envelope = await send("EXPORT_REPORT", {
+        serial: target,
+        reportType: "OPERATOR_ATTESTATION",
+        ...(effOp ? { operatorId: effOp } : {}),
+      });
+      const p = payloadOf(envelope);
+      if (envelope?.status === "OK" && p) {
+        const pdfPathVal = readString(p, "attestationPdfPath") ?? readString(p, "pdfPath") ?? "";
+        const fileNameVal = readString(p, "attestationPdfFileName") ?? readString(p, "pdfFileName") ?? "";
+        const shaVal = readString(p, "attestationPdfSha256") ?? readString(p, "pdfSha256") ?? "";
+        if (pdfPathVal) {
+          setAttestationPdfBySerial((prev) => ({
+            ...prev,
+            [target]: { pdfPath: pdfPathVal, fileName: fileNameVal || pdfPathVal, sha256: shaVal },
+          }));
+        }
+      }
+    } finally {
+      setExportingAttestationBySerial((prev) => ({ ...prev, [target]: false }));
+    }
+  };
+
+  /**
+   * Automatic Post-Reboot Lifecycle Watcher:
+   * Tracks every device whose wipe/reset was triggered:
+   * - `awaiting_disconnect` -> `rebooting` when the phone leaves ADB to format storage
+   * - `rebooting` -> `verifying` -> `verified` (+ automatic Device Closure Report PDF!)
+   *   the instant the phone reconnects over ADB as `authorized`.
+   */
+  useEffect(() => {
+    const watches = Object.entries(rebootWatchBySerial);
+    if (watches.length === 0) return;
+
+    for (const [watchSerial, watch] of watches) {
+      if (watch.phase === "idle" || watch.phase === "verified" || watch.phase === "verifying") {
+        continue;
+      }
+      const liveDev = connectedDevices.find((d) => d.serial === watchSerial);
+      const isGoneOrDisconnected = !liveDev || liveDev.state === "disconnected";
+      const isAuthorized = liveDev?.state === "authorized";
+
+      if (watch.phase === "awaiting_disconnect" && isGoneOrDisconnected) {
+        setRebootWatchBySerial((prev) => ({
+          ...prev,
+          [watchSerial]: {
+            ...watch,
+            phase: "rebooting",
+            statusMessage:
+              "Phone disconnected and is rebooting through factory reset. Waiting for reconnection...",
+          },
+        }));
+        continue;
+      }
+
+      if ((watch.phase === "rebooting" || watch.phase === "oobe_prompt") && isAuthorized) {
+        void runLivePostResetVerify(watchSerial, false);
+      }
+    }
+  }, [connectedDevices, rebootWatchBySerial, runLivePostResetVerify]);
+
+  /**
+   * Non-blocking OOBE prompt timer: after 25s in `rebooting` without ADB returning
+   * (normal stock Android behavior since factory reset resets USB Debugging to OFF),
+   * transition to `oobe_prompt` so the operator can either re-enable USB Debugging
+   * or confirm Setup Wizard (OOBE) reached and download the Device Closure Report.
+   */
+  useEffect(() => {
+    const activeRebooting = Object.entries(rebootWatchBySerial).filter(
+      ([, w]) => w.phase === "rebooting",
+    );
+    if (activeRebooting.length === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      for (const [s, w] of Object.entries(rebootWatchRef.current)) {
+        if (w.phase === "rebooting" && now - w.triggeredAtMs >= 25_000) {
+          setRebootWatchBySerial((prev) => {
+            const cur = prev[s];
+            if (!cur || cur.phase !== "rebooting") return prev;
+            return {
+              ...prev,
+              [s]: {
+                ...cur,
+                phase: "oobe_prompt",
+                statusMessage:
+                  "Phone rebooted (stock Android turns USB Debugging off at Setup Wizard). Re-enable USB Debugging for automated ADB verification, or confirm Setup Wizard (OOBE) reached to close & download the Device Closure Report.",
+              },
+            };
+          });
+        }
+      }
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [rebootWatchBySerial]);
+
+  /**
+   * Live FRP Account Readiness Auto-Watcher (2.5s):
+   * Watches devices where the operator is signing out Google/OEM FRP accounts.
+   * The instant `frpAccountCount === 0 && secondaryUserCount === 0`, CYVRA automatically
+   * clears remaining non-FRP 3rd-party accounts and enrolls Device Owner hands-free!
+   */
+  useEffect(() => {
+    const watchedSerials = Object.entries(liveWatcherBySerial)
+      .filter(([, enabled]) => enabled)
+      .map(([s]) => s);
+    if (watchedSerials.length === 0) return;
+
+    const timer = window.setInterval(() => {
+      for (const s of watchedSerials) {
+        if (busyBySerial[s] || prereqBusyBySerial[s]) continue;
+        void (async () => {
+          const prereq = await checkSanitizePrerequisites(s, true);
+          if (!prereq) return;
+          if (prereq.deviceOwnerActive) {
+            setLiveWatcherBySerial((prev) => ({ ...prev, [s]: false }));
+            setSerialPrereqNotice(s, "Device Owner is active — ready for Zero-Touch Verified Sanitize!");
+            return;
+          }
+          if (prereq.frpAccountCount === 0 && prereq.secondaryUserCount === 0) {
+            setLiveWatcherBySerial((prev) => ({ ...prev, [s]: false }));
+            setSerialPrereqNotice(
+              s,
+              "0 FRP accounts detected! Automatically clearing remaining app accounts and enrolling Device Owner...",
+            );
+            await handleProvisionDeviceOwner(s);
+          }
+        })();
+      }
+    }, 2_500);
+
+    return () => window.clearInterval(timer);
+  }, [
+    liveWatcherBySerial,
+    busyBySerial,
+    prereqBusyBySerial,
+    checkSanitizePrerequisites,
+    handleProvisionDeviceOwner,
+    setSerialPrereqNotice,
+  ]);
 
   const runExport = async (targetSerial?: string) => {
     const target = (targetSerial ?? lastScanSerial ?? serial).trim();
@@ -2284,24 +2616,15 @@ function App() {
   const preflightReady = readBoolean(preflightPayload, "readyToScan");
 
   const inventoryPayload = payloadOf(inventory);
-  const startPayload = payloadOf(sanitize.start);
-  const authorizePayload = payloadOf(sanitize.authorize);
-  const confirmPayload = payloadOf(sanitize.confirm);
   const executePayload = payloadOf(sanitize.execute);
 
   const executeStatus = readString(executePayload, "executionStatus");
-  // `readString` returns null when the field is absent, and an absent status is not a
-  // blocked outcome - it is no outcome at all. The guard makes that explicit instead of
-  // leaning on the implicit null → false coercion, which is what kept this line a type
-  // error while every gate reported green: desktop has no `typecheck` task, so `pnpm -r
-  // typecheck` skipped it entirely.
   const blocked =
     executeStatus !== null && BLOCKED_EXECUTION_STATUSES.includes(executeStatus);
 
   const startOk = sanitize.start?.status === "OK";
   const authorizeOk = sanitize.authorize?.status === "OK";
   const confirmOk = sanitize.confirm?.status === "OK";
-  const phrase = readString(startPayload, "step2PhraseRequired");
 
   const exportPayload = payloadOf(exported);
   const reportJsonPath = readString(exportPayload, "reportJsonPath");
@@ -2334,9 +2657,13 @@ function App() {
     export: scanOk ? null : "Complete a scan first.",
   };
 
-  /** True while a Host command belonging to this stage is in flight. */
-  const stageInFlight = (key: StepKey): boolean =>
-    busy !== null && STAGE_COMMANDS[key].includes(busy);
+  const activeDeviceBusy = serial.trim() ? (busyBySerial[serial.trim()] ?? null) : busy;
+
+  /** True while a Host command belonging to this stage is in flight for the selected phone. */
+  const stageInFlight = (key: StepKey): boolean => {
+    const currentCmd = activeDeviceBusy ?? busy;
+    return currentCmd !== null && STAGE_COMMANDS[key].includes(currentCmd);
+  };
 
   /** The furthest exchange this stage has completed. */
   const stageEnvelope: Record<StepKey, HostEnvelope | null> = {
@@ -2391,21 +2718,15 @@ function App() {
    * Host reports fourteen of fourteen, that is what is shown, and if it does
    * not, the count shown is the one the Host gave.
    */
-  const checklistCatalogue = readObjectList(payloadOf(checklist), "checks");
   const checklistProgress = readObject(payloadOf(checklistRecorded), "progress");
   const checklistOutcomes = readList(payloadOf(checklist), "outcomes");
   const activeSlotNum = serial.trim() ? (slotOfSerial[serial.trim()] ?? 1) : 1;
   const activeSlotLabel = slotLabelFor(activeSlotNum);
   const activeSlotLiveAnswers = slotChecklistAnswers[activeSlotLabel] ?? checklistAnswers;
   const liveAnsweredCount = Object.values(activeSlotLiveAnswers).filter(Boolean).length;
-  const checklistExpected =
-    readCount(checklistProgress, "expectedCount") ??
-    (checklistCatalogue.length > 0 ? checklistCatalogue.length : 14);
   const checklistAnswered =
     readCount(checklistProgress, "answeredCount") ?? liveAnsweredCount;
   const checklistComplete = readBoolean(checklistProgress, "complete") === true;
-
-  const activeDeviceBusy = serial.trim() ? (busyBySerial[serial.trim()] ?? null) : busy;
 
   const nodeStates: Record<StepKey, NodeState> = {
     connect:
@@ -2490,31 +2811,6 @@ function App() {
   const lockDownload =
     lockWhenBusy ??
     (!scanOk ? "Scan the phone first - the report is produced by the scan." : null);
-  const lockGuide =
-    lockWhenBusy ??
-    (!scanOk
-      ? "Scan the phone first - only a finished scan can be purged."
-      : startOk
-        ? "The purge guide has already been started for this scan."
-        : null);
-  const lockAcknowledge =
-    lockWhenBusy ??
-    (!startOk
-      ? "Start the purge guide first."
-      : authorizeOk
-        ? "You have already acknowledged the warning."
-        : null);
-  const lockConfirm =
-    lockWhenBusy ??
-    (!authorizeOk
-      ? "Acknowledge the warning first."
-      : !phrase
-        ? "The workstation has not issued a confirmation phrase yet."
-        : confirmOk
-          ? "You have already confirmed the purge."
-          : null);
-  const lockExecute =
-    lockWhenBusy ?? (!confirmOk ? "Confirm the purge first." : null);
 
   /**
    * The workstation check (`preflight`) is NOT turned into operator copy
@@ -2820,8 +3116,27 @@ function App() {
    */
   const controlsBySerial = new Map(deviceRowsView.map((row) => [row.device.serial, row]));
 
-  /** Row the operator has opened in place. Opening a row changes no screen. */
-  const [expandedSlot, setExpandedSlot] = useState<number | null>(null);
+  /** Multi-slot expand so operators can inspect/operate multiple phones side-by-side in parallel. */
+  const [expandedSlots, setExpandedSlots] = useState<number[]>([]);
+  const toggleExpandedSlot = (slotNumber: number) => {
+    setExpandedSlots((prev) =>
+      prev.includes(slotNumber) ? prev.filter((n) => n !== slotNumber) : [...prev, slotNumber],
+    );
+  };
+
+  const openSanitizeForSerial = useCallback(
+    (targetSerial: string) => {
+      const slotNum = slotOfSerial[targetSerial] ?? 1;
+      setSanitizeSlotIndex(slotNum - 1);
+      setSerial(targetSerial);
+      setSerialFromHost(true);
+      setScreen("sanitize");
+      if (!busyBySerial[targetSerial] && !prereqBusyBySerial[targetSerial]) {
+        void checkSanitizePrerequisites(targetSerial);
+      }
+    },
+    [slotOfSerial, busyBySerial, prereqBusyBySerial, checkSanitizePrerequisites],
+  );
 
   const handleSlotStageAction = (
     targetSerial: string,
@@ -2845,13 +3160,7 @@ function App() {
       return;
     }
     if (stageKey === "sanitize") {
-      selectDeviceForStage(targetSerial, "sanitize");
-      if (!isDeviceBusy) {
-        void checkSanitizePrerequisites(targetSerial);
-      }
-      window.setTimeout(() => {
-        sanitizeSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 80);
+      openSanitizeForSerial(targetSerial);
       return;
     }
     if (stageKey === "verify") {
@@ -2866,7 +3175,45 @@ function App() {
     }
   };
 
-  const DEFAULT_OUTCOMES = ["PASSED", "FAILED", "NOT_PERFORMED", "UNRESOLVED"];
+  // ---- Parallel Rack Batch Actions (Core USP: True Multi-Device Concurrency) ----
+  const parallelEligibleForScan = deviceRowsView.filter(
+    (row) => row.scanLock === null && !row.scanCompleted && !row.deviceBusy,
+  );
+  const parallelEligibleForApps = deviceRowsView.filter(
+    (row) => row.scanCompleted && !row.appScanCompleted && !row.deviceBusy && row.device.state === "authorized",
+  );
+  const parallelEligibleForSanitize = deviceRowsView.filter(
+    (row) =>
+      row.sanitizeReady &&
+      !row.deviceBusy &&
+      row.device.state === "authorized" &&
+      !closureBySerial[row.device.serial]?.closurePdfPath,
+  );
+  const parallelEligibleForDownload = deviceRowsView.filter(
+    (row) => row.reportReady && !row.deviceBusy,
+  );
+
+  const runParallelScanAll = () => {
+    const cap = Math.min(50, licenseScansRemaining ?? 50);
+    const targets = parallelEligibleForScan.slice(0, Math.max(0, cap));
+    void Promise.allSettled(targets.map((row) => runScan(row.device.serial)));
+  };
+
+  const runParallelAppsAll = () => {
+    void Promise.allSettled(parallelEligibleForApps.map((row) => loadInventory(row.device.serial)));
+  };
+
+  const runParallelSanitizeAll = () => {
+    void Promise.allSettled(
+      parallelEligibleForSanitize.map((row) => runConsolidatedSanitizeConfirm(row.device.serial)),
+    );
+  };
+
+  const runParallelDownloadAll = () => {
+    void Promise.allSettled(parallelEligibleForDownload.map((row) => runExport(row.device.serial)));
+  };
+
+  const DEFAULT_OUTCOMES = ["PASS", "DEFECT_OBSERVED", "NOT_APPLICABLE", "NOT_PERFORMED"];
 
   const attestationCatalogue: ChecklistCheck[] = useMemo(() => {
     const payload = payloadOf(checklist);
@@ -2938,10 +3285,13 @@ function App() {
       const checklistRec =
         sessionEnv?.checklistRecorded ??
         (devSerial === (lastScanSerial ?? serial) ? checklistRecorded : null);
+      const checklistRecPayload = payloadOf(checklistRec);
+      const checklistRecProgress = readObject(checklistRecPayload, "progress");
       const isComplete =
         checklistRec?.status === "OK" &&
-        (readBoolean(payloadOf(checklistRec), "complete") === true ||
-          readBoolean(payloadOf(checklistRec), "checklistComplete") === true);
+        (readBoolean(checklistRecProgress, "complete") === true ||
+          readBoolean(checklistRecPayload, "complete") === true ||
+          readBoolean(checklistRecPayload, "checklistComplete") === true);
 
       const slotAns =
         slotChecklistAnswers[label] ??
@@ -2950,6 +3300,7 @@ function App() {
         (k) => Boolean(slotAns[k]),
       ).length;
 
+      const attPdf = devSerial ? attestationPdfBySerial[devSerial] : undefined;
       return {
         slotNumber: slotNum,
         label,
@@ -2961,6 +3312,9 @@ function App() {
         checklistExpected: attestationCatalogue.length,
         checklistRecordedAt:
           checklistRec?.status === "OK" ? readString(payloadOf(checklistRec), "recordedAt") : null,
+        attestationPdfPath: attPdf?.pdfPath ?? null,
+        attestationPdfFileName: attPdf?.fileName ?? null,
+        attestationPdfSha256: attPdf?.sha256 ?? null,
       };
     });
   }, [
@@ -2973,7 +3327,103 @@ function App() {
     slotChecklistAnswers,
     checklistAnswers,
     attestationCatalogue.length,
+    attestationPdfBySerial,
   ]);
+
+  const sanitizationSlots: SanitizationSlotItem[] = useMemo(() => {
+    return Array.from({ length: DEVICE_SLOT_CAPACITY }, (_, i) => {
+      const slotNum = i + 1;
+      const label = slotLabelFor(slotNum);
+      const entry = Object.entries(slotOfSerial).find(([, num]) => num === slotNum);
+      const devSerial = entry ? entry[0] : null;
+      const dev = devSerial ? connectedDevices.find((d) => d.serial === devSerial) ?? null : null;
+      const rowState = devSerial ? deviceRows[devSerial] : undefined;
+      const recorded = rowState?.stages ?? {};
+      const scanDone =
+        recorded.scan?.tone === "completed" ||
+        recorded.scan?.tone === "partial" ||
+        (devSerial ? deviceEnvelopes[devSerial]?.scan?.status === "OK" : false);
+      const appDone =
+        recorded.applications?.tone === "completed" ||
+        recorded.applications?.tone === "partial" ||
+        (devSerial ? deviceEnvelopes[devSerial]?.inventory?.status === "OK" : false);
+      const prereq = devSerial ? prereqBySerial[devSerial] : undefined;
+      const rebootPhase = (devSerial ? rebootWatchBySerial[devSerial]?.phase : undefined) ?? "idle";
+      const hasClosure = Boolean(devSerial && closureBySerial[devSerial]?.closurePdfPath);
+      const actionReq =
+        Boolean(devSerial) &&
+        !hasClosure &&
+        ((prereq !== undefined &&
+          !prereq.deviceOwnerActive &&
+          (prereq.frpAccountCount > 0 || prereq.secondaryUserCount > 0 || Boolean(prereq.lastDpmError))) ||
+          recorded.sanitize?.tone === "blocked" ||
+          rebootPhase === "oobe_prompt");
+      const attEnv = devSerial ? deviceEnvelopes[devSerial]?.checklistRecorded ?? null : null;
+      const attPayload = payloadOf(attEnv);
+      const attProgress = readObject(attPayload, "progress");
+      const attComplete =
+        recorded.verify?.tone === "completed" ||
+        (attEnv?.status === "OK" &&
+          (readBoolean(attProgress, "complete") === true ||
+            readBoolean(attPayload, "complete") === true));
+
+      return {
+        slotNumber: slotNum,
+        label,
+        serial: devSerial,
+        make: dev?.make ?? null,
+        model: dev?.model ?? null,
+        connectionState: dev?.state ?? null,
+        opaqueReference: dev?.opaqueReference ?? null,
+        agentInstalled: dev?.agentInstalled === true,
+        agentVersion: dev?.agentVersion ?? null,
+        sanitizationCapability: dev?.sanitizationCapability ?? null,
+        scanCompleted: scanDone,
+        appScanCompleted: appDone,
+        sanitizeTone: recorded.sanitize?.tone ?? "pending",
+        sanitizeNote: recorded.sanitize?.note ?? "Not started for this phone.",
+        attestationComplete: attComplete,
+        rebootPhase,
+        hasClosureReport: hasClosure,
+        actionRequired: actionReq,
+      };
+    });
+  }, [
+    slotOfSerial,
+    connectedDevices,
+    deviceRows,
+    deviceEnvelopes,
+    prereqBySerial,
+    rebootWatchBySerial,
+    closureBySerial,
+  ]);
+
+  const sanitizeBadgeCount = useMemo(
+    () =>
+      sanitizationSlots.filter(
+        (s) =>
+          s.serial !== null &&
+          (s.actionRequired ||
+            s.rebootPhase === "awaiting_disconnect" ||
+            s.rebootPhase === "rebooting" ||
+            s.rebootPhase === "verifying" ||
+            s.rebootPhase === "oobe_prompt"),
+      ).length,
+    [sanitizationSlots],
+  );
+
+  const handleUpdateSlotNote = useCallback(
+    (slotLabel: string, checkId: string, note: string) => {
+      setSlotChecklistNotes((prev) => ({
+        ...prev,
+        [slotLabel]: {
+          ...(prev[slotLabel] ?? {}),
+          [checkId]: note,
+        },
+      }));
+    },
+    [],
+  );
 
   const handleUpdateSlotAnswer = useCallback(
     (slotLabel: string, checkId: string, outcome: string) => {
@@ -2995,7 +3445,11 @@ function App() {
   );
 
   const handleRecordAttestationFromScreen = useCallback(
-    async (targetSerial: string, answers: Record<string, string>) => {
+    async (
+      targetSerial: string,
+      answers: Record<string, string>,
+      notes?: Record<string, string>,
+    ) => {
       setChecklistAnswers(answers);
       const payload = payloadOf(checklist);
       const checks = readObjectList(payload, "checks");
@@ -3005,18 +3459,22 @@ function App() {
           ? catalogueChecks.map((c) => {
               const id = readString(c, "id");
               const outcome = id ? answers[id] : undefined;
-              return id && outcome ? { id, outcome } : null;
+              const note = id && notes?.[id]?.trim() ? notes[id].trim() : undefined;
+              return id && outcome ? { id, outcome, ...(note ? { note } : {}) } : null;
             })
-          : Object.entries(answers).map(([id, outcome]) => ({ id, outcome }))
-      ).filter((row): row is { id: string; outcome: string } => row !== null);
+          : Object.entries(answers).map(([id, outcome]) => {
+              const note = notes?.[id]?.trim() ? notes[id].trim() : undefined;
+              return { id, outcome, ...(note ? { note } : {}) };
+            })
+      ).filter((row): row is { id: string; outcome: string; note?: string } => row !== null);
 
       patchStage(targetSerial, "verify", {
         tone: "in-progress",
-        note: "Recording this phone's technician checks.",
+        note: "Recording physical checks and issuing stamped PDF...",
         at: clockNow(),
       });
 
-      const effOp = (activeOperatorId.trim() || operatorId.trim());
+      const effOp = activeOperatorId.trim() || operatorId.trim();
       const envelope = await send("RECORD_CHECKLIST", {
         serial: targetSerial,
         results,
@@ -3030,10 +3488,24 @@ function App() {
       });
 
       if (envelope?.status === "OK") {
+        const recPayload = payloadOf(envelope);
+        const attPath = readString(recPayload, "attestationPdfPath");
+        const attFile = readString(recPayload, "attestationPdfFileName");
+        const attSha = readString(recPayload, "attestationPdfSha256");
+        if (attPath) {
+          setAttestationPdfBySerial((prev) => ({
+            ...prev,
+            [targetSerial]: {
+              pdfPath: attPath,
+              fileName: attFile ?? attPath,
+              sha256: attSha ?? "",
+            },
+          }));
+        }
         setChecklist(await send("GET_CHECKLIST", { serial: targetSerial }));
         patchStage(targetSerial, "verify", {
           tone: "completed",
-          note: `Technician checks recorded for this phone by ${effOp || "technician"}.`,
+          note: `Attested & stamped PDF issued by ${effOp || "technician"}.`,
           at: clockNow(),
         });
       } else {
@@ -3092,17 +3564,19 @@ function App() {
       <tbody>
         {slots.map((slot) => {
           const controls = slot.serial === null ? undefined : controlsBySerial.get(slot.serial);
-          const isExpanded = expandedSlot === slot.slotNumber;
+          const isExpanded = expandedSlots.includes(slot.slotNumber);
           const scanLock = controls?.scanLock ?? null;
           const reportReady = controls?.reportReady ?? false;
           const activeReason = controls?.activeReason ?? null;
+          const slotWatch = slot.serial ? rebootWatchBySerial[slot.serial] : undefined;
+          const slotClosure = slot.serial ? closureBySerial[slot.serial] : undefined;
 
           return (
             <Fragment key={slot.label}>
               <tr
                 className={`monitor-row is-${slot.tone}${isExpanded ? " is-open" : ""}`}
                 aria-expanded={isExpanded}
-                onClick={() => setExpandedSlot(isExpanded ? null : slot.slotNumber)}
+                onClick={() => toggleExpandedSlot(slot.slotNumber)}
               >
                 <td className="col-slot">{String(slot.slotNumber).padStart(2, "0")}</td>
                 <td className="col-pop">
@@ -3244,7 +3718,7 @@ function App() {
                     title={isExpanded ? "Hide details" : "Show details and actions"}
                     onClick={(event) => {
                       event.stopPropagation();
-                      setExpandedSlot(isExpanded ? null : slot.slotNumber);
+                      toggleExpandedSlot(slot.slotNumber);
                     }}
                   >
                     {isExpanded ? "−" : "⋯"}
@@ -3267,7 +3741,7 @@ function App() {
                         </div>
                         <div>
                           <dt>Agent Installation</dt>
-                          <dd>{slot.device?.agentInstalled ? `Installed (v${slot.device.agentVersion ?? "2.2.3"})` : "Not installed / Standby"}</dd>
+                          <dd>{slot.device?.agentInstalled ? `Installed (v${slot.device.agentVersion ?? "2.3.0"})` : "Not installed / Standby"}</dd>
                         </div>
                         <div>
                           <dt>Agent Health</dt>
@@ -3326,7 +3800,11 @@ function App() {
                         </div>
                         <div>
                           <dt>Verification Status</dt>
-                          <dd>{STAGE_TONE_TEXT[slot.stages.find((s) => s.key === "verify")?.tone ?? "pending"]}</dd>
+                          <dd>
+                            {slot.stages.find((s) => s.key === "verify")?.tone === "pending"
+                              ? "Optional (Not Performed)"
+                              : STAGE_TONE_TEXT[slot.stages.find((s) => s.key === "verify")?.tone ?? "pending"]}
+                          </dd>
                         </div>
                         <div>
                           <dt>Final Result</dt>
@@ -3353,88 +3831,171 @@ function App() {
                       </ul>
 
                       {slot.serial !== null && (
-                        <div className="detail-actions">
-                          <button
-                            type="button"
-                            className="btn btn-action-hw"
-                            disabled={scanLock !== null}
-                            title={scanLock ?? `Run Hardware Scan for ${slot.label}`}
-                            aria-label={`Hardware Scan for ${slot.label}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              selectDeviceForStage(slot.serial, "scan");
-                              void runScan(slot.serial);
-                            }}
-                          >
-                            Hardware Scan
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-action-app"
-                            disabled={!slot.scanCompleted || Boolean(controls?.deviceBusy)}
-                            title={`Run Application Inventory for ${slot.label}`}
-                            aria-label={`Application Inventory for ${slot.label}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              selectDeviceForStage(slot.serial, "inventory");
-                              void loadInventory(slot.serial);
-                            }}
-                          >
-                            Application Inventory
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-action-sanitize"
-                            disabled={!controls?.sanitizeReady || Boolean(controls?.deviceBusy)}
-                            title={
-                              controls?.sanitizeReady
-                                ? `Approve and execute sanitization for ${slot.label}`
-                                : `Complete both Hardware Scan and Application Inventory for ${slot.label} before Sanitization.`
-                            }
-                            aria-label={`Sanitize Device for ${slot.label}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              selectDeviceForStage(slot.serial, "sanitize");
-                              void runConsolidatedSanitizeConfirm(slot.serial);
-                            }}
-                          >
-                            Sanitize Device
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-action-verify"
-                            disabled={Boolean(controls?.deviceBusy)}
-                            title={`Open Verification Checklist for ${slot.label}`}
-                            aria-label={`Verification for ${slot.label}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              handleSlotStageAction(slot.serial, "verify", scanLock, slot.scanCompleted);
-                            }}
-                          >
-                            Verification
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-action-download"
-                            disabled={!reportReady}
-                            title={
-                              reportReady
-                                ? `Download reports for ${slot.label}`
-                                : `Reports are downloadable for ${slot.label} only after scan completes successfully.`
-                            }
-                            aria-label={`Download reports for ${slot.label}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              selectDeviceForStage(slot.serial, "export");
-                              void runExport(slot.serial);
-                            }}
-                          >
-                            Download Reports
-                          </button>
-                          <span className={`detail-activity is-${slugify(slot.rowState.status)}`}>
-                            {slot.rowState.status}
-                          </span>
-                        </div>
+                        <>
+                          {slotWatch && (slotWatch.phase === "oobe_prompt" || slotWatch.phase === "rebooting") && (
+                            <div className="detail-inline-banner is-reboot">
+                              <span>
+                                <strong>{slot.label} Post-Reboot:</strong>{" "}
+                                {slotWatch.phase === "oobe_prompt"
+                                  ? "USB Debugging turns off after factory reset. Reconnect USB Debugging for ADB verification, or confirm Setup Wizard (OOBE) reached."
+                                  : "Phone is rebooting — waiting for reconnection to auto-verify & download Device Closure Report."}
+                              </span>
+                              <div className="detail-inline-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-compact"
+                                  disabled={Boolean(controls?.deviceBusy)}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    void runLivePostResetVerify(slot.serial!, true);
+                                  }}
+                                >
+                                  Confirm OOBE &amp; Download Closure Report
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-compact"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    openSanitizeForSerial(slot.serial!);
+                                  }}
+                                >
+                                  Open Sanitization &amp; OEM &rarr;
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {slot.stages.find((s) => s.key === "sanitize")?.tone === "blocked" && (
+                            <div className="detail-inline-banner is-action">
+                              <span>
+                                <strong>{slot.label} Prerequisite Required:</strong> Open Sanitization &amp; OEM to view FRP accounts / OEM steps and run zero-touch wipe (session preserved — no credit lost).
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-compact"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  openSanitizeForSerial(slot.serial!);
+                                }}
+                              >
+                                Resolve in Sanitization &amp; OEM &rarr;
+                              </button>
+                            </div>
+                          )}
+
+                          {slotClosure?.closurePdfPath && (
+                            <div className="detail-inline-banner is-closed">
+                              <span>
+                                <strong>{slot.label} Device Closure Report Ready:</strong>{" "}
+                                <code>{slotClosure.closurePdfFileName ?? slotClosure.closurePdfPath}</code>
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-compact"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  void handleOpenReportsFolder();
+                                }}
+                              >
+                                Open Downloads/CYVRA
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="detail-actions">
+                            <button
+                              type="button"
+                              className="btn btn-action-hw"
+                              disabled={scanLock !== null}
+                              title={scanLock ?? `Run Hardware Scan for ${slot.label}`}
+                              aria-label={`Hardware Scan for ${slot.label}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                selectDeviceForStage(slot.serial, "scan");
+                                void runScan(slot.serial);
+                              }}
+                            >
+                              Hardware Scan
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-action-app"
+                              disabled={!slot.scanCompleted || Boolean(controls?.deviceBusy)}
+                              title={`Run Application Inventory for ${slot.label}`}
+                              aria-label={`Application Inventory for ${slot.label}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                selectDeviceForStage(slot.serial, "inventory");
+                                void loadInventory(slot.serial);
+                              }}
+                            >
+                              Application Inventory
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-action-sanitize"
+                              disabled={!controls?.sanitizeReady || Boolean(controls?.deviceBusy)}
+                              title={
+                                controls?.sanitizeReady
+                                  ? `Execute zero-touch sanitization for ${slot.label}`
+                                  : `Complete both Hardware Scan and Application Inventory for ${slot.label} before Sanitization.`
+                              }
+                              aria-label={`Sanitize Device for ${slot.label}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void runConsolidatedSanitizeConfirm(slot.serial);
+                              }}
+                            >
+                              Sanitize Device
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-compact"
+                              title={`Open dedicated Sanitization & Multi-OEM page for ${slot.label}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openSanitizeForSerial(slot.serial!);
+                              }}
+                            >
+                              OEM &amp; Closure &rarr;
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-action-verify"
+                              disabled={Boolean(controls?.deviceBusy)}
+                              title={`Optional: Open Operator Physical Attestation for ${slot.label}`}
+                              aria-label={`Verification for ${slot.label}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                handleSlotStageAction(slot.serial, "verify", scanLock, slot.scanCompleted);
+                              }}
+                            >
+                              Verification (Optional)
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-action-download"
+                              disabled={!reportReady}
+                              title={
+                                reportReady
+                                  ? `Download reports for ${slot.label}`
+                                  : `Reports are downloadable for ${slot.label} only after scan completes successfully.`
+                              }
+                              aria-label={`Download reports for ${slot.label}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                selectDeviceForStage(slot.serial, "export");
+                                void runExport(slot.serial);
+                              }}
+                            >
+                              Download Reports
+                            </button>
+                            <span className={`detail-activity is-${slugify(slot.rowState.status)}`}>
+                              {slot.rowState.status}
+                            </span>
+                          </div>
+                        </>
                       )}
                     </div>
                   </td>
@@ -3530,7 +4091,7 @@ function App() {
             title={
               updateInfo?.updateAvailable
                 ? `Update v${updateInfo.latestVersion} available (SHA-256 verified)`
-                : `Current build v${appVersion ?? "2.2.3"} — click to check for updates`
+                : `Current build v${appVersion ?? "2.3.0"} — click to check for updates`
             }
             onClick={() => void handleCheckForUpdates(true)}
           >
@@ -3539,7 +4100,7 @@ function App() {
               ? "CHECKING..."
               : updateInfo?.updateAvailable && updateInfo.latestVersion
                 ? `UPDATE v${updateInfo.latestVersion}`
-                : `v${appVersion ?? "2.2.3"} · UPDATES`}
+                : `v${appVersion ?? "2.3.0"} · UPDATES`}
           </button>
 
           <button
@@ -3770,11 +4331,34 @@ function App() {
           </button>
           <button
             type="button"
+            className={`screen-nav-btn${screen === "sanitize" ? " is-active" : ""}`}
+            aria-current={screen === "sanitize" ? "page" : undefined}
+            onClick={() => {
+              const target = activeSerialRef.current.trim() || connectedDevices[0]?.serial || "";
+              if (target && slotOfSerial[target]) {
+                setSanitizeSlotIndex(slotOfSerial[target] - 1);
+                if (!prereqBySerial[target] && !prereqBusyBySerial[target]) {
+                  void checkSanitizePrerequisites(target);
+                }
+              }
+              setScreen("sanitize");
+            }}
+          >
+            Sanitization &amp; OEM
+            {sanitizeBadgeCount > 0 && (
+              <span className="nav-badge-count" aria-label={`${sanitizeBadgeCount} device(s) need attention`}>
+                {sanitizeBadgeCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             className={`screen-nav-btn${screen === "attestation" ? " is-active" : ""}`}
             aria-current={screen === "attestation" ? "page" : undefined}
             onClick={() => openScreen("attestation")}
           >
             Operator Attestation
+            <span className="nav-optional-tag">Optional</span>
           </button>
           <button
             type="button"
@@ -3796,6 +4380,45 @@ function App() {
           decodedCount={ledger?.entries.length ?? 0}
           onRefresh={() => void refreshLedger()}
         />
+      ) : screen === "sanitize" ? (
+        <SanitizationOemScreen
+          slots={sanitizationSlots}
+          selectedSlotIndex={sanitizeSlotIndex}
+          onSelectSlot={setSanitizeSlotIndex}
+          onBackToInspection={() => openScreen("workflow")}
+          onOpenAttestation={(idx) => {
+            setAttestationSlotIndex(idx);
+            openScreen("attestation");
+          }}
+          onOpenReportsFolder={() => void handleOpenReportsFolder()}
+          prereqBySerial={prereqBySerial}
+          prereqBusyBySerial={prereqBusyBySerial}
+          prereqNoticeBySerial={prereqNoticeBySerial}
+          assistedResetBySerial={assistedResetBySerial}
+          rebootWatchBySerial={rebootWatchBySerial}
+          closureBySerial={closureBySerial}
+          busyBySerial={Object.fromEntries(
+            Object.entries(busyBySerial).filter((entry): entry is [string, string] => Boolean(entry[1])),
+          )}
+          liveWatcherBySerial={liveWatcherBySerial}
+          lastBlockReasonsBySerial={lastBlockReasonsBySerial}
+          lastExecStatusBySerial={lastExecStatusBySerial}
+          onToggleLiveWatcher={(targetSerial) =>
+            setLiveWatcherBySerial((prev) => ({ ...prev, [targetSerial]: !prev[targetSerial] }))
+          }
+          onCheckReadiness={async (targetSerial) => {
+            await checkSanitizePrerequisites(targetSerial);
+          }}
+          onOpenSettings={(targetSerial, targetScreen) =>
+            handleOpenDeviceSettings(targetScreen, targetSerial)
+          }
+          onProvisionDeviceOwner={(targetSerial) => handleProvisionDeviceOwner(targetSerial)}
+          onExecuteZeroTouchSanitize={(targetSerial) => runConsolidatedSanitizeConfirm(targetSerial)}
+          onRunLivePostResetVerify={(targetSerial) => runLivePostResetVerify(targetSerial, false)}
+          onConfirmOobeClosure={(targetSerial) => runLivePostResetVerify(targetSerial, true)}
+          onDownloadClosureReport={handleDownloadClosureReport}
+          onAssistedReset={(targetSerial, mode) => handleAssistedReset(mode, targetSerial)}
+        />
       ) : screen === "attestation" ? (
         <OperatorAttestationScreen
           slots={attestationSlots}
@@ -3804,12 +4427,23 @@ function App() {
           activeOperatorId={activeOperatorId}
           onOpenOperatorModal={() => void handleOpenOperatorModal()}
           onRecordAttestation={handleRecordAttestationFromScreen}
+          onDownloadAttestationPdf={handleDownloadAttestationPdf}
+          onOpenReportsFolder={() => void handleOpenReportsFolder()}
           onBackToInspection={() => openScreen("workflow")}
           checklistCatalogue={attestationCatalogue}
           checklistOutcomes={checklistOutcomes.length > 0 ? checklistOutcomes : DEFAULT_OUTCOMES}
           slotAnswers={slotChecklistAnswers}
+          slotNotes={slotChecklistNotes}
           onUpdateAnswer={handleUpdateSlotAnswer}
-          busy={busy === "RECORD_CHECKLIST"}
+          onUpdateNote={handleUpdateSlotNote}
+          busy={
+            busy === "RECORD_CHECKLIST" ||
+            Object.values(busyBySerial).some((cmd) => cmd === "RECORD_CHECKLIST")
+          }
+          exportingPdf={Boolean(
+            attestationSlots[attestationSlotIndex]?.serial &&
+              exportingAttestationBySerial[attestationSlots[attestationSlotIndex].serial!],
+          )}
           loadingChecklist={busy === "GET_CHECKLIST"}
           error={
             checklistRecorded?.status === "ERROR"
@@ -4003,6 +4637,45 @@ function App() {
               </button>
             )}
 
+            <div className="parallel-rack-bar" aria-label="Parallel multi-device batch actions">
+              <button
+                type="button"
+                className="btn btn-action-hw btn-compact"
+                disabled={parallelEligibleForScan.length === 0}
+                title="Launch Hardware Scan concurrently across all authorized unscanned phones"
+                onClick={runParallelScanAll}
+              >
+                Scan All ({parallelEligibleForScan.length})
+              </button>
+              <button
+                type="button"
+                className="btn btn-action-app btn-compact"
+                disabled={parallelEligibleForApps.length === 0}
+                title="Load Application Inventory concurrently across all scanned phones"
+                onClick={runParallelAppsAll}
+              >
+                App Scan All ({parallelEligibleForApps.length})
+              </button>
+              <button
+                type="button"
+                className="btn btn-action-sanitize btn-compact"
+                disabled={parallelEligibleForSanitize.length === 0}
+                title="Execute Zero-Touch Verified Sanitization concurrently across all qualified phones"
+                onClick={runParallelSanitizeAll}
+              >
+                Sanitize Ready ({parallelEligibleForSanitize.length})
+              </button>
+              <button
+                type="button"
+                className="btn btn-action-download btn-compact"
+                disabled={parallelEligibleForDownload.length === 0}
+                title="Download reports concurrently for all scanned phones"
+                onClick={runParallelDownloadAll}
+              >
+                Download All ({parallelEligibleForDownload.length})
+              </button>
+            </div>
+
             <span className="toolbar-spacer" />
 
             <span className="toolbar-updated">
@@ -4189,14 +4862,15 @@ function App() {
           </footer>
         </section>
 
-        {/* Workflow navigation: a compact tab strip over the five operation
-            panels the wizard still owns. The connection stage is deliberately
-            absent - its state is carried per-device by the 50-slot dashboard
-            above, and a sixth tab repeating it would show the same fact twice.
-            The stage numbering is left untouched: this is still a six-stage
-            workflow and an operator reading "Step 2 of 6" is reading the truth. */}
+        {/* Compact diagnostic & report detail tabs for the selected slot.
+            Sanitization & Multi-OEM Readiness and Operator Physical Attestation each
+            have their own dedicated top-level pages so Inspection stays focused on the
+            50-slot parallel rack without single-device clutter. */}
         <nav className="stage-tabs" aria-label="Workflow stages">
-          {STEPS.filter((step) => step.key !== "connect").map((step) => {
+          {STEPS.filter(
+            (step) =>
+              step.key !== "connect" && step.key !== "sanitize" && step.key !== "checklist",
+          ).map((step) => {
             const state = nodeStates[step.key];
             const slug = stateSlug[state];
             const reason = stepLock[step.key];
@@ -4215,16 +4889,7 @@ function App() {
                     : `Step ${step.index}: ${step.label}. ${state}`
                 }
                 title={reason ?? `${step.label}: ${state}`}
-                onClick={() => {
-                  setActiveStep(step.key);
-                  if (
-                    step.key === "sanitize" &&
-                    serial.trim() &&
-                    sanitizePrereq?.serial !== serial.trim()
-                  ) {
-                    void checkSanitizePrerequisites(serial.trim());
-                  }
-                }}
+                onClick={() => setActiveStep(step.key)}
               >
                 <span className="stage-tab-index" aria-hidden="true">
                   {spinning ? (
@@ -4240,13 +4905,26 @@ function App() {
           })}
         </nav>
 
-        <section className="wizard-card" ref={sanitizeSectionRef}>
+        <section className="wizard-card">
           <div className="step-head">
             <span className="step-index">{activeMeta.index}</span>
             <div className="step-titles">
               <h2>{activeMeta.heading}</h2>
               <span className="step-kicker">
                 Step {activeMeta.index} of {STEPS.length}
+                {serial.trim() && (
+                  <>
+                    {" · "}
+                    <strong className="wizard-target-slot">
+                      Target: {activeSlotLabel}
+                      {(() => {
+                        const d = connectedDevices.find((dev) => dev.serial === serial.trim());
+                        const name = [d?.make, d?.model].filter(Boolean).join(" ");
+                        return name ? ` (${name})` : "";
+                      })()}
+                    </strong>
+                  </>
+                )}
               </span>
             </div>
             <span className={`step-state is-${stateSlug[nodeStates[activeStep]]}`}>
@@ -4493,419 +5171,8 @@ function App() {
               </>
             )}
 
-            {/* ---- Step 4 ------------------------------------------------ */}
-            {activeStep === "sanitize" && (
-              <>
-                <div className="oem-sanitize-panel">
-                  <div className="oem-sanitize-head">
-                    <div>
-                      <strong>Multi-OEM Sanitization Readiness &amp; Universal Reset (Android 8–16)</strong>
-                      <p className="oem-sanitize-sub">
-                        Supports Samsung One UI, OPPO/OnePlus/Realme ColorOS, Xiaomi HyperOS/MIUI, Vivo FuntouchOS, Pixel &amp; Motorola.
-                        Silent wipe requires Device Owner (0 accounts + OEM toggle); Assisted Reset works immediately on every brand.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      disabled={!serial.trim() || prereqBusy !== null || activeDeviceBusy !== null}
-                      onClick={() => void checkSanitizePrerequisites()}
-                    >
-                      {prereqBusy === "CHECK" ? "Checking..." : "Check Device Readiness"}
-                    </button>
-                  </div>
-
-                  {sanitizePrereq && (
-                    <div className="kv-grid oem-prereq-grid">
-                      <div className="kv">
-                        <span className="card-label">Device &amp; OEM OS</span>
-                        <strong>
-                          {sanitizePrereq.manufacturer} {sanitizePrereq.model} · Android {sanitizePrereq.androidVersion} (API {sanitizePrereq.apiLevel}) · {sanitizePrereq.oemSkin}
-                        </strong>
-                      </div>
-                      <div className="kv">
-                        <span className="card-label">Device Owner (Silent Wipe)</span>
-                        <strong className={sanitizePrereq.deviceOwnerActive ? "text-ok" : "text-warn"}>
-                          {sanitizePrereq.deviceOwnerActive
-                            ? "ACTIVE — Silent Wipe Ready"
-                            : "NOT ENROLLED (Standard User)"}
-                        </strong>
-                      </div>
-                      <div className="kv">
-                        <span className="card-label">Active Accounts</span>
-                        <strong className={sanitizePrereq.accountCount === 0 ? "text-ok" : "text-warn"}>
-                          {sanitizePrereq.accountCount === 0
-                            ? "0 Accounts (Clean)"
-                            : `${sanitizePrereq.accountCount} Account(s): ${sanitizePrereq.accountProviders.join(", ")}`}
-                        </strong>
-                      </div>
-                      <div className="kv">
-                        <span className="card-label">Secondary / Cloned Profiles</span>
-                        <strong className={sanitizePrereq.secondaryUserCount === 0 ? "text-ok" : "text-warn"}>
-                          {sanitizePrereq.secondaryUserCount === 0
-                            ? "0 Secondary Users"
-                            : `${sanitizePrereq.secondaryUserCount} Profile(s) Detected`}
-                        </strong>
-                      </div>
-                    </div>
-                  )}
-
-                  {sanitizePrereq && sanitizePrereq.oemGuidance.length > 0 && (
-                    <div className="oem-guidance-box">
-                      <span className="card-label">Recommended OEM Steps</span>
-                      <ul className="oem-guidance-list">
-                        {sanitizePrereq.oemGuidance.map((stepText, idx) => (
-                          <li key={idx}>{stepText}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  <div className="action-row oem-action-row">
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      disabled={!serial.trim() || prereqBusy !== null || activeDeviceBusy !== null}
-                      title="Open Android Accounts screen directly on the connected phone to sign out accounts"
-                      onClick={() => void handleOpenDeviceSettings("ACCOUNTS")}
-                    >
-                      {prereqBusy === "SETTINGS_ACCOUNTS" ? "Opening..." : "Open Accounts on Phone"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      disabled={!serial.trim() || prereqBusy !== null || activeDeviceBusy !== null}
-                      title="Open Developer Options on the phone (e.g. ColorOS 'Disable permission monitoring' or Xiaomi 'USB debugging Security settings')"
-                      onClick={() => void handleOpenDeviceSettings("DEVELOPER")}
-                    >
-                      {prereqBusy === "SETTINGS_DEVELOPER" ? "Opening..." : "Open Developer Options"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-compact"
-                      disabled={!serial.trim() || prereqBusy !== null || activeDeviceBusy !== null || Boolean(sanitizePrereq?.deviceOwnerActive)}
-                      title="Run governed ADB dpm set-device-owner for silent cryptographic wipe (requires 0 accounts)"
-                      onClick={() => void handleProvisionDeviceOwner()}
-                    >
-                      {prereqBusy === "PROVISION_DO"
-                        ? "Enrolling..."
-                        : sanitizePrereq?.deviceOwnerActive
-                          ? "Device Owner Enrolled"
-                          : "Enroll Device Owner (Auto)"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-compact"
-                      disabled={!serial.trim() || prereqBusy !== null || activeDeviceBusy !== null}
-                      title="Universal cross-brand fallback: launch the phone's official Factory Reset UI directly on screen"
-                      onClick={() => void handleAssistedReset("SETTINGS_UI")}
-                    >
-                      {prereqBusy === "ASSISTED_SETTINGS_UI"
-                        ? "Launching..."
-                        : "Assisted Reset: Launch Reset UI"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-compact"
-                      disabled={!serial.trim() || prereqBusy !== null || activeDeviceBusy !== null}
-                      title="Universal hardware fallback: reboot the phone directly into Android Recovery Mode to run Wipe Data / Format Data"
-                      onClick={() => void handleAssistedReset("RECOVERY_REBOOT")}
-                    >
-                      {prereqBusy === "ASSISTED_RECOVERY_REBOOT"
-                        ? "Rebooting..."
-                        : "Assisted Reset: Reboot to Recovery"}
-                    </button>
-                  </div>
-
-                  {prereqNotice && (
-                    <div className="band band-note oem-notice" role="status">
-                      <strong>SANITIZATION READINESS</strong>
-                      <span>{prereqNotice}</span>
-                    </div>
-                  )}
-
-                  {assistedResetResult && assistedResetResult.nextSteps.length > 0 && (
-                    <div className="oem-guidance-box">
-                      <span className="card-label">
-                        Assisted Reset Instructions ({assistedResetResult.status})
-                      </span>
-                      <ol className="oem-guidance-list">
-                        {assistedResetResult.nextSteps.map((stepText, idx) => (
-                          <li key={idx}>{stepText}</li>
-                        ))}
-                      </ol>
-                    </div>
-                  )}
-                </div>
-
-                <div className="action-row">
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    disabled={!(scanOk && inventory?.status === "OK") || activeDeviceBusy !== null}
-                    title={
-                      scanOk && inventory?.status === "OK"
-                        ? "Execute verified silent Device Owner sanitization and generate Sanitization Audit Report"
-                        : "Complete both Hardware Scan and Application Inventory for this phone before executing sanitization."
-                    }
-                    aria-label="SANITIZE_CONFIRM"
-                    onClick={() => void runConsolidatedSanitizeConfirm()}
-                  >
-                    {activeDeviceBusy === "SANITIZE_AUTHORIZE"
-                      ? "Executing Sanitization..."
-                      : "Execute Verified Sanitize"}
-                  </button>
-                </div>
-
-                <details className="advanced-sanitize-disclosure">
-                  <summary>Advanced Step-by-Step Protocol Controls</summary>
-                  <div className="action-row advanced-sanitize-actions">
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      disabled={!scanOk || startOk || activeDeviceBusy !== null}
-                      title={lockGuide ?? undefined}
-                      aria-label={
-                        activeDeviceBusy === "SANITIZE_START" ? "Working..." : activeMeta.primary
-                      }
-                      onClick={() => void runSanitize("start")}
-                    >
-                      {activeDeviceBusy === "SANITIZE_START" ? "Working..." : activeMeta.primary}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      disabled={!startOk || authorizeOk || activeDeviceBusy !== null}
-                      title={lockAcknowledge ?? undefined}
-                      aria-label={
-                        activeDeviceBusy === "SANITIZE_AUTHORIZE" ? "Working..." : "Acknowledge the warning"
-                      }
-                      onClick={() => void runSanitize("authorize")}
-                    >
-                      {activeDeviceBusy === "SANITIZE_AUTHORIZE" ? "Working..." : "Acknowledge the warning"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      disabled={!authorizeOk || !phrase || confirmOk || activeDeviceBusy !== null}
-                      title={lockConfirm ?? undefined}
-                      aria-label={
-                        activeDeviceBusy === "SANITIZE_CONFIRM" ? "Working..." : "Confirm the purge"
-                      }
-                      onClick={() => void runSanitize("confirm")}
-                    >
-                      {activeDeviceBusy === "SANITIZE_CONFIRM" ? "Working..." : "Confirm the purge"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-compact"
-                      disabled={!confirmOk || activeDeviceBusy !== null}
-                      title={lockExecute ?? undefined}
-                      aria-label={activeDeviceBusy === "SANITIZE_EXECUTE" ? "Working..." : "Run the purge"}
-                      onClick={() => void runSanitize("execute")}
-                    >
-                      {activeDeviceBusy === "SANITIZE_EXECUTE" ? "Working..." : "Run the purge"}
-                    </button>
-                  </div>
-                </details>
-
-                <Outcome envelope={sanitize.start} />
-                {startPayload && (
-                  <div className="kv-grid">
-                    <div className="kv">
-                      <span className="card-label">Eligible</span>
-                      <strong>{String(readBoolean(startPayload, "eligible") ?? false)}</strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Operation</span>
-                      <strong>
-                        <Value value={readString(startPayload, "operationId")} />
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Current step</span>
-                      <strong>
-                        <Value value={readString(startPayload, "currentStep")} />
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Confirmation phrase</span>
-                      <strong>
-                        <Value value={phrase} fallback="Not issued" />
-                      </strong>
-                      <small>
-                        Supplied back to the workstation verbatim - never typed here.
-                      </small>
-                    </div>
-                  </div>
-                )}
-
-                <Outcome envelope={sanitize.authorize} />
-                {authorizePayload && (
-                  <div className="kv-grid">
-                    <div className="kv">
-                      <span className="card-label">Recorded step</span>
-                      <strong>
-                        <Value value={readString(authorizePayload, "step")} />
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Acknowledged</span>
-                      <strong>
-                        {String(readBoolean(authorizePayload, "acknowledged") ?? false)}
-                      </strong>
-                    </div>
-                  </div>
-                )}
-
-                <Outcome envelope={sanitize.confirm} />
-                {confirmPayload && (
-                  <div className="kv-grid">
-                    <div className="kv">
-                      <span className="card-label">Recorded step</span>
-                      <strong>
-                        <Value value={readString(confirmPayload, "step")} />
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Phrase accepted</span>
-                      <strong>
-                        {String(readBoolean(confirmPayload, "phraseAccepted") ?? false)}
-                      </strong>
-                    </div>
-                  </div>
-                )}
-
-                <Outcome envelope={sanitize.execute} />
-
-                {blocked && executePayload && (
-                  <div className="band band-blocked">
-                    <strong>SILENT WIPE BLOCKED — PREREQUISITE ACTION REQUIRED</strong>
-                    <span>
-                      Android OS declined silent DevicePolicyManager erasure because this handset is not enrolled as Device Owner (or has active user accounts). No data was falsely marked erased. Remove accounts and click &ldquo;Enroll Device Owner (Auto)&rdquo; above, or trigger &ldquo;Assisted Reset: Launch Reset UI&rdquo; / &ldquo;Reboot to Recovery&rdquo; immediately.
-                    </span>
-                    <dl className="blocked-facts">
-                      <dt>Execution Status</dt>
-                      <dd>{executeStatus}</dd>
-                      <dt>Lifecycle Outcome</dt>
-                      <dd>
-                        <Value value={readString(executePayload, "lifecycleOutcome")} />
-                      </dd>
-                      <dt>Verification Status</dt>
-                      <dd>
-                        <Value value={readString(executePayload, "verificationStatus")} />
-                      </dd>
-                      <dt>Sanitization Claimed</dt>
-                      <dd>{String(readBoolean(executePayload, "successClaimed") ?? false)}</dd>
-                      <dt>Execution Success</dt>
-                      <dd>{String(readBoolean(executePayload, "executionSuccess") ?? false)}</dd>
-                    </dl>
-
-                    <h4>Prerequisite Block Details</h4>
-                    <ListBlock
-                      values={readList(executePayload, "blockReasons")}
-                      empty="Check Device Readiness above to view account and Device Owner status."
-                    />
-                  </div>
-                )}
-
-                {executePayload && !blocked && (
-                  <div className="kv-grid">
-                    <div className="kv">
-                      <span className="card-label">Execution status</span>
-                      <strong>
-                        <Value value={executeStatus} />
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Lifecycle outcome</span>
-                      <strong>
-                        <Value value={readString(executePayload, "lifecycleOutcome")} />
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span className="card-label">Success claimed</span>
-                      <strong>{String(readBoolean(executePayload, "successClaimed") ?? false)}</strong>
-                    </div>
-                  </div>
-                )}
-
-                {confirmOk && !executePayload && (
-                  <p className="hint">
-                    Ready to run the purge. The workstation reports its own decision, and this
-                    screen shows whatever it returns - it never claims success on its own.
-                  </p>
-                )}
-              </>
-            )}
-
-            {/* ---- Step 5: unified handoff to dedicated Operator Attestation workspace ---- */}
-            {activeStep === "checklist" && (
-              <div className="attestation-unified-card">
-                <div className="attestation-handoff-banner">
-                  <div className="attestation-handoff-header">
-                    <strong>Dedicated Operator Physical Attestation Workspace (50 Bench Slots)</strong>
-                    <span className={`badge ${checklistComplete ? "badge-qualified" : "badge-unqualified"}`}>
-                      {checklistComplete ? "VERIFIED" : "PENDING"}
-                    </span>
-                  </div>
-                  <p>
-                    All physical inspection checklists are recorded in the dedicated <strong>Operator Attestation</strong> tab so every phone&apos;s checks stay bound to its bench slot ({activeSlotLabel}) and active technician identity without duplicate forms.
-                  </p>
-                </div>
-
-                <div className="kv-grid">
-                  <div className="kv">
-                    <span className="card-label">Selected Bench Slot</span>
-                    <strong>{serial.trim() ? activeSlotLabel : "No phone selected"}</strong>
-                  </div>
-                  <div className="kv">
-                    <span className="card-label">Active Technician</span>
-                    <strong>{activeOperatorId.trim() || "Not set (click Operator pill above)"}</strong>
-                  </div>
-                  <div className="kv">
-                    <span className="card-label">Physical Checks Progress</span>
-                    <strong>
-                      {checklistAnswered} of {checklistExpected} answered
-                    </strong>
-                  </div>
-                  <div className="kv">
-                    <span className="card-label">Attestation Status</span>
-                    <strong>{checklistComplete ? "Recorded & Sealed" : "Awaiting Technician Sign-Off"}</strong>
-                  </div>
-                </div>
-
-                <div className="action-row">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => {
-                      const target = serial.trim();
-                      if (target && slotOfSerial[target]) {
-                        setAttestationSlotIndex(slotOfSerial[target] - 1);
-                      }
-                      openScreen("attestation");
-                      if (!checklist) {
-                        void loadChecklist(target || undefined);
-                      }
-                    }}
-                  >
-                    Open Operator Attestation ({activeSlotLabel}) &rarr;
-                  </button>
-                  {!activeOperatorId.trim() && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => void handleOpenOperatorModal()}
-                    >
-                      Set Active Technician ID
-                    </button>
-                  )}
-                </div>
-
-                {checklistRecorded && <Outcome envelope={checklistRecorded} />}
-              </div>
-            )}
+            {/* Step 4 (Sanitization & Multi-OEM) and Step 5 (Operator Attestation) now live
+                in dedicated top-level pages with explicit 50-slot binding so Inspection stays clean. */}
 
             {/* ---- Step 6 ------------------------------------------------ */}
             {activeStep === "export" && (

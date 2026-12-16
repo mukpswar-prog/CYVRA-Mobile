@@ -11,6 +11,9 @@ export interface AttestationSlotItem {
   checklistAnswered: number;
   checklistExpected: number;
   checklistRecordedAt?: string | null;
+  attestationPdfPath?: string | null;
+  attestationPdfFileName?: string | null;
+  attestationPdfSha256?: string | null;
 }
 
 export interface ChecklistCheck {
@@ -27,13 +30,22 @@ export interface OperatorAttestationScreenProps {
   onSelectSlot: (index: number) => void;
   activeOperatorId: string;
   onOpenOperatorModal: () => void;
-  onRecordAttestation: (serial: string, answers: Record<string, string>) => Promise<void>;
+  onRecordAttestation: (
+    serial: string,
+    answers: Record<string, string>,
+    notes?: Record<string, string>,
+  ) => Promise<void>;
+  onDownloadAttestationPdf?: (serial: string) => Promise<void>;
+  onOpenReportsFolder?: () => void;
   onBackToInspection?: () => void;
   checklistCatalogue: ChecklistCheck[];
   checklistOutcomes: string[];
   slotAnswers: Record<string, Record<string, string>>; // slotLabel -> { checkId: outcome }
+  slotNotes?: Record<string, Record<string, string>>; // slotLabel -> { checkId: note }
   onUpdateAnswer: (slotLabel: string, checkId: string, outcome: string) => void;
+  onUpdateNote?: (slotLabel: string, checkId: string, note: string) => void;
   busy: boolean;
+  exportingPdf?: boolean;
   loadingChecklist?: boolean;
   error: string | null;
 }
@@ -54,7 +66,7 @@ const DEFAULT_CHECKS: ChecklistCheck[] = [
   { id: "PHY-006", priority: "P1", category: "Tamper Evidence", title: "Hardware Tamper-Evident Seals", description: "Factory warranty stickers, screws, and internal liquid ingress indicators (LDI) uncompromised." },
 ];
 
-const DEFAULT_OUTCOMES = ["PASSED", "FAILED", "NOT_PERFORMED", "UNRESOLVED"];
+const DEFAULT_OUTCOMES = ["PASS", "DEFECT_OBSERVED", "NOT_APPLICABLE", "NOT_PERFORMED"];
 
 export function OperatorAttestationScreen({
   slots,
@@ -63,16 +75,23 @@ export function OperatorAttestationScreen({
   activeOperatorId,
   onOpenOperatorModal,
   onRecordAttestation,
+  onDownloadAttestationPdf,
+  onOpenReportsFolder,
   onBackToInspection,
   checklistCatalogue,
   checklistOutcomes,
   slotAnswers,
+  slotNotes = {},
   onUpdateAnswer,
+  onUpdateNote,
   busy,
+  exportingPdf = false,
   loadingChecklist = false,
   error,
 }: OperatorAttestationScreenProps) {
   const [filter, setFilter] = useState<"all" | "assigned" | "unassigned">("all");
+  const [localNotes, setLocalNotes] = useState<Record<string, Record<string, string>>>({});
+  const [declarationAccepted, setDeclarationAccepted] = useState(true);
 
   const effectiveChecks = useMemo(() => {
     return checklistCatalogue && checklistCatalogue.length > 0 ? checklistCatalogue : DEFAULT_CHECKS;
@@ -85,6 +104,10 @@ export function OperatorAttestationScreen({
   const currentSlot = slots[selectedSlotIndex] ?? slots[0];
   const slotLabel = currentSlot?.label ?? "CYVRA.01";
   const currentAnswers = slotAnswers[slotLabel] ?? {};
+  const currentNotes = useMemo(
+    () => ({ ...(localNotes[slotLabel] ?? {}), ...(slotNotes[slotLabel] ?? {}) }),
+    [localNotes, slotNotes, slotLabel],
+  );
 
   const filteredSlots = useMemo(() => {
     if (filter === "assigned") return slots.filter((s) => s.serial !== null);
@@ -93,25 +116,63 @@ export function OperatorAttestationScreen({
   }, [slots, filter]);
 
   const assignedCount = useMemo(() => slots.filter((s) => s.serial !== null).length, [slots]);
-  const completedCount = useMemo(() => slots.filter((s) => s.serial !== null && s.checklistComplete).length, [slots]);
+  const completedCount = useMemo(
+    () => slots.filter((s) => s.serial !== null && s.checklistComplete).length,
+    [slots],
+  );
 
-  const allAnswered = useMemo(() => {
-    if (!currentSlot || !currentSlot.serial) return false;
-    return effectiveChecks.length > 0 && effectiveChecks.every((check) => Boolean(currentAnswers[check.id]));
-  }, [currentSlot, effectiveChecks, currentAnswers]);
-
-  const answeredCount = useMemo(() => {
-    return effectiveChecks.filter((c) => Boolean(currentAnswers[c.id])).length;
+  const summary = useMemo(() => {
+    let passed = 0;
+    let failed = 0;
+    let notPerformed = 0;
+    let notApplicable = 0;
+    for (const c of effectiveChecks) {
+      const v = currentAnswers[c.id];
+      if (v === "PASS" || v === "PASSED") passed++;
+      else if (v === "DEFECT_OBSERVED" || v === "FAILED") failed++;
+      else if (v === "NOT_PERFORMED") notPerformed++;
+      else if (v === "NOT_APPLICABLE" || v === "UNRESOLVED") notApplicable++;
+    }
+    const answered = passed + failed + notPerformed + notApplicable;
+    return {
+      passed,
+      failed,
+      notPerformed,
+      notApplicable,
+      answered,
+      remaining: effectiveChecks.length - answered,
+    };
   }, [effectiveChecks, currentAnswers]);
+
+  const allAnswered = Boolean(currentSlot?.serial) && effectiveChecks.length > 0 && summary.remaining === 0;
 
   const handleSelectOutcome = (checkId: string, outcome: string) => {
     if (!currentSlot || !currentSlot.serial) return;
     onUpdateAnswer(slotLabel, checkId, outcome);
   };
 
+  const handleNoteChange = (checkId: string, note: string) => {
+    if (!currentSlot || !currentSlot.serial) return;
+    setLocalNotes((prev) => ({
+      ...prev,
+      [slotLabel]: { ...(prev[slotLabel] ?? {}), [checkId]: note },
+    }));
+    onUpdateNote?.(slotLabel, checkId, note);
+  };
+
+  const handleMarkRemainingPassed = () => {
+    if (!currentSlot || !currentSlot.serial) return;
+    const passOutcome = effectiveOutcomes.includes("PASS") ? "PASS" : "PASSED";
+    for (const check of effectiveChecks) {
+      if (!currentAnswers[check.id]) {
+        onUpdateAnswer(slotLabel, check.id, passOutcome);
+      }
+    }
+  };
+
   const handleRecord = async () => {
-    if (!currentSlot || !currentSlot.serial || !allAnswered || busy) return;
-    await onRecordAttestation(currentSlot.serial, currentAnswers);
+    if (!currentSlot || !currentSlot.serial || !allAnswered || busy || !declarationAccepted) return;
+    await onRecordAttestation(currentSlot.serial, currentAnswers, currentNotes);
   };
 
   return (
@@ -120,6 +181,7 @@ export function OperatorAttestationScreen({
         <div>
           <div className="attestation-title-row">
             <h1 className="page-title">Operator Physical Attestation</h1>
+            <span className="badge badge-optional">Optional Workflow</span>
             {onBackToInspection && (
               <button
                 type="button"
@@ -131,8 +193,7 @@ export function OperatorAttestationScreen({
             )}
           </div>
           <p className="workflow-note">
-            Identity-bound physical hardware inspection for bench slots CYVRA.01 through CYVRA.50.
-            Human physical observations are sealed separately from software-collected telemetry.
+            Optional human physical inspection for bench slots CYVRA.01–CYVRA.50. Devices can complete sanitization and Device Closure Reports with or without attestation. Recording an attestation generates a <strong>separate standalone PDF report with an Official OPERATOR ATTESTED Seal Stamp</strong>.
           </p>
         </div>
 
@@ -167,7 +228,7 @@ export function OperatorAttestationScreen({
           <div className="slots-summary-stats">
             <span><strong>{assignedCount}</strong> of 50 slots connected</span>
             <span className="divider">•</span>
-            <span><strong>{completedCount}</strong> verified</span>
+            <span><strong>{completedCount}</strong> attested</span>
           </div>
 
           <div className="filter-pill-group" role="radiogroup" aria-label="Filter Slots">
@@ -214,7 +275,7 @@ export function OperatorAttestationScreen({
                 onClick={() => onSelectSlot(slot.slotNumber - 1)}
                 title={
                   isAssigned
-                    ? `${slot.label}: ${slot.serial} (${isComplete ? "Attestation Complete" : "Attestation Pending"})`
+                    ? `${slot.label}: ${[slot.make, slot.model].filter(Boolean).join(" ") || slot.serial} (${isComplete ? "Attestation Sealed" : "Optional — Not Attested"})`
                     : `${slot.label}: Unassigned (No device connected)`
                 }
                 aria-pressed={isSelected}
@@ -241,27 +302,28 @@ export function OperatorAttestationScreen({
               ) : (
                 <span className="badge badge-muted">Unassigned</span>
               )}
+              {currentSlot.checklistComplete && (
+                <span className="badge badge-stamped">✓ ATTESTED STAMP ISSUED</span>
+              )}
             </h2>
           </div>
 
           <div className="slot-meta-strip">
             <div className="meta-item">
-              <span className="meta-label">Physical Serial:</span>
-              <strong className="meta-value path">
-                {currentSlot.serial ?? "None (No physical device established)"}
+              <span className="meta-label">Target Device:</span>
+              <strong className="meta-value">
+                {currentSlot.model
+                  ? `${currentSlot.make ? `${currentSlot.make} ` : ""}${currentSlot.model}`
+                  : currentSlot.serial
+                    ? "Connected Android Device"
+                    : "None"}
               </strong>
             </div>
-            {currentSlot.model && (
-              <div className="meta-item">
-                <span className="meta-label">Model:</span>
-                <strong className="meta-value">{currentSlot.make ? `${currentSlot.make} ` : ""}{currentSlot.model}</strong>
-              </div>
-            )}
             <div className="meta-item">
               <span className="meta-label">Checklist Progress:</span>
               <strong className="meta-value">
                 {currentSlot.serial
-                  ? `${answeredCount} of ${effectiveChecks.length} Answered`
+                  ? `${summary.answered} of ${effectiveChecks.length} Answered`
                   : "N/A (Slot Unassigned)"}
               </strong>
             </div>
@@ -275,7 +337,7 @@ export function OperatorAttestationScreen({
               <h3>No Physical Device Established</h3>
               <p>
                 Slot <strong>{currentSlot.label}</strong> has no physical device bound to it over USB/ADB.
-                Connect an authorized test device to establish physical hardware identity before recording operator attestation.
+                Connect an authorized device to establish physical hardware identity before recording an optional operator attestation.
               </p>
               <p className="subtle">
                 Physical observations cannot be manufactured for an empty slot.
@@ -284,29 +346,93 @@ export function OperatorAttestationScreen({
           </div>
         ) : (
           <div className="attestation-content">
+            {/* ---- Official Visual ATTESTED Stamp + Separate Stamped PDF Download Card ---- */}
             {currentSlot.checklistComplete && (
-              <div className="notice-banner is-success">
-                <span className="banner-glyph" aria-hidden="true">✓</span>
-                <div>
-                  <strong>Attestation Verified for {currentSlot.label} ({currentSlot.serial})</strong>
+              <div className="attestation-seal-card">
+                <div className={`official-stamp-preview${summary.failed > 0 ? " is-amber" : " is-emerald"}`}>
+                  <span className="stamp-ribbon">OFFICIAL CYVRA ATTESTATION SEAL</span>
+                  <strong className="stamp-headline">
+                    {summary.failed > 0 ? "ATTESTED · DEFECTS NOTED" : "✓ OPERATOR ATTESTED"}
+                  </strong>
+                  <div className="stamp-meta">
+                    <span>SCORE: {summary.passed} PASS / {summary.failed} FAIL ({effectiveChecks.length})</span>
+                    <span>BY: {activeOperatorId || "OPERATOR"}</span>
+                    {currentSlot.checklistRecordedAt && (
+                      <span>UTC: {currentSlot.checklistRecordedAt.slice(0, 19)}Z</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="seal-download-info">
+                  <h3>Standalone Attested PDF Report Ready ({currentSlot.label})</h3>
                   <p>
-                    Physical checklist completed and stamped by technician. All human observations are sealed with the device session.
+                    Physical inspection observations and technician notes have been cryptographically bound to this session and stamped with the Official CYVRA Operator Attestation Seal.
                   </p>
+                  {currentSlot.attestationPdfFileName && (
+                    <div className="seal-file-meta">
+                      <code>{currentSlot.attestationPdfFileName}</code>
+                      {currentSlot.attestationPdfSha256 && (
+                        <span className="seal-sha">SHA-256: {currentSlot.attestationPdfSha256.slice(0, 16)}…</span>
+                      )}
+                    </div>
+                  )}
+                  <div className="seal-actions">
+                    {onDownloadAttestationPdf && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-compact"
+                        disabled={exportingPdf || busy}
+                        onClick={() => void onDownloadAttestationPdf(currentSlot.serial!)}
+                      >
+                        {exportingPdf ? "Generating Stamped PDF..." : "Download Attested PDF Report"}
+                      </button>
+                    )}
+                    {onOpenReportsFolder && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-compact"
+                        onClick={onOpenReportsFolder}
+                      >
+                        Open Downloads/CYVRA
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
 
+            {/* ---- Physical Condition Summary Counters & Quick Helper ---- */}
+            <div className="attestation-summary-bar">
+              <div className="attestation-counters">
+                <span className="att-counter is-pass">Pass: <strong>{summary.passed}</strong></span>
+                <span className="att-counter is-fail">Defect: <strong>{summary.failed}</strong></span>
+                <span className="att-counter is-neutral">N/A: <strong>{summary.notApplicable}</strong></span>
+                <span className="att-counter is-neutral">N/P: <strong>{summary.notPerformed}</strong></span>
+                <span className="att-counter is-remaining">Remaining: <strong>{summary.remaining}</strong></span>
+              </div>
+              {summary.remaining > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-compact"
+                  onClick={handleMarkRemainingPassed}
+                  title="Pre-fill unanswered checks as PASSED for rapid bench verification (review every row before sealing)"
+                >
+                  Mark All Remaining Passed ({summary.remaining})
+                </button>
+              )}
+            </div>
+
             <div className="checks-table-container">
               {loadingChecklist && (
                 <div className="checklist-loading-bar" role="status">
-                  Loading ratified physical inspection checklist from workstation engine...
+                  Loading ratified 14-point physical inspection checklist from workstation engine...
                 </div>
               )}
               <table className="checks-table">
                 <thead>
                   <tr>
                     <th className="col-check-id">Check ID</th>
-                    <th className="col-check-info">Physical Inspection Criterion</th>
+                    <th className="col-check-info">Physical Inspection Criterion &amp; Defect Notes</th>
                     <th className="col-check-actions">Technician Verdict</th>
                   </tr>
                 </thead>
@@ -314,6 +440,7 @@ export function OperatorAttestationScreen({
                   {effectiveChecks.map((check) => {
                     const selectedOutcome = currentAnswers[check.id];
                     const scopeText = cleanScopeText(check.description);
+                    const noteValue = currentNotes[check.id] ?? "";
 
                     return (
                       <tr key={check.id} className={selectedOutcome ? "is-answered" : "is-unanswered"}>
@@ -333,17 +460,39 @@ export function OperatorAttestationScreen({
                           <span className="check-category">{check.category ?? "Hardware Integrity"}</span>
                           <strong className="check-title">{check.title}</strong>
                           {scopeText && <p className="check-desc">{scopeText}</p>}
+                          <input
+                            type="text"
+                            className="check-note-input"
+                            placeholder="Optional technician observation / defect note (printed in stamped PDF)..."
+                            value={noteValue}
+                            maxLength={200}
+                            aria-label={`Observation note for ${check.id}`}
+                            onChange={(e) => handleNoteChange(check.id, e.target.value)}
+                          />
                         </td>
                         <td className="col-check-actions">
                           <div className="outcome-btn-group" role="radiogroup" aria-label={`Outcome for ${check.id}`}>
                             {effectiveOutcomes.map((outcome) => {
                               const isChecked = selectedOutcome === outcome;
                               const toneSlug =
-                                outcome === "PASSED"
+                                outcome === "PASS" || outcome === "PASSED"
                                   ? "pass"
-                                  : outcome === "FAILED"
+                                  : outcome === "DEFECT_OBSERVED" || outcome === "FAILED"
                                     ? "fail"
                                     : "neutral";
+
+                              const shortLabel =
+                                outcome === "PASS" || outcome === "PASSED"
+                                  ? "PASS"
+                                  : outcome === "DEFECT_OBSERVED"
+                                    ? "DEFECT"
+                                    : outcome === "FAILED"
+                                      ? "FAIL"
+                                      : outcome === "NOT_APPLICABLE"
+                                        ? "N/A"
+                                        : outcome === "NOT_PERFORMED"
+                                          ? "N/P"
+                                          : "UNRES";
 
                               return (
                                 <button
@@ -354,7 +503,7 @@ export function OperatorAttestationScreen({
                                   aria-pressed={isChecked}
                                   title={`Mark ${check.id} as ${outcome}`}
                                 >
-                                  {outcome === "PASSED" ? "PASS" : outcome === "FAILED" ? "FAIL" : outcome === "NOT_PERFORMED" ? "N/P" : "UNRES"}
+                                  {shortLabel}
                                 </button>
                               );
                             })}
@@ -367,28 +516,47 @@ export function OperatorAttestationScreen({
               </table>
             </div>
 
+            <div className="attestation-declaration">
+              <label className="declaration-checkbox">
+                <input
+                  type="checkbox"
+                  checked={declarationAccepted}
+                  onChange={(e) => setDeclarationAccepted(e.target.checked)}
+                />
+                <span>
+                  I confirm that I physically inspected device <strong>{currentSlot.label}</strong> on this bench and authorize stamping these human observations onto a standalone CYVRA Operator Attestation PDF Report.
+                </span>
+              </label>
+            </div>
+
             <div className="attestation-submit-bar">
               <div className="submit-info">
                 {!activeOperatorId && (
-                  <span className="warning-text">⚠️ No Operator ID assigned. Setting your technician identity is required before certification.</span>
+                  <span className="warning-text">⚠️ No Operator ID set. Click &ldquo;Set Operator&rdquo; above to stamp your name/ID on the official attestation seal.</span>
                 )}
                 {activeOperatorId && !allAnswered && (
-                  <span>Please answer all {effectiveChecks.length} checks ({effectiveChecks.length - answeredCount} remaining).</span>
+                  <span>Please answer all {effectiveChecks.length} checks ({summary.remaining} remaining).</span>
                 )}
                 {activeOperatorId && allAnswered && (
-                  <span className="success-text">✓ All checks answered. Ready to stamp attestation.</span>
+                  <span className="success-text">✓ All {effectiveChecks.length} checks answered. Ready to seal &amp; issue Official ATTESTED PDF Report.</span>
                 )}
               </div>
 
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={!allAnswered || busy}
-                onClick={handleRecord}
-                aria-label={busy ? "Recording..." : `Record Attestation for ${currentSlot.label}`}
-              >
-                {busy ? "Recording..." : `Record Attestation (${currentSlot.label})`}
-              </button>
+              <div className="submit-btn-group">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!allAnswered || busy || !declarationAccepted}
+                  onClick={() => void handleRecord()}
+                  aria-label={busy ? "Recording..." : `Record Attestation for ${currentSlot.label}`}
+                >
+                  {busy
+                    ? "Sealing & Generating Stamped PDF..."
+                    : currentSlot.checklistComplete
+                      ? `Update & Re-Stamp Attestation (${currentSlot.label})`
+                      : `Record & Stamp Attestation (${currentSlot.label})`}
+                </button>
+              </div>
             </div>
           </div>
         )}

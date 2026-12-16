@@ -151,6 +151,11 @@ class HostProtocolDispatcher(
         var hwScanPdfArtifact: WrittenPdfArtifact? = null,
         var appScanPdfArtifact: WrittenPdfArtifact? = null,
         var sanitizationAuditPdfArtifact: WrittenPdfArtifact? = null,
+        var attestationPdfArtifact: WrittenPdfArtifact? = null,
+        var closurePdfArtifact: WrittenPdfArtifact? = null,
+        var assistedResetInitiated: Boolean = false,
+        var assistedResetMode: String? = null,
+        var awaitingPostRebootVerification: Boolean = false,
         var sanitizedDisconnected: Boolean = false,
     ) {
         fun resetSanitizationState(keepStart: Boolean = false) {
@@ -158,6 +163,8 @@ class HostProtocolDispatcher(
             operatorConfirmationPhrase = null
             lifecycleResult = null
             sanitizationAuditPdfArtifact = null
+            closurePdfArtifact = null
+            awaitingPostRebootVerification = false
             if (!keepStart) {
                 lifecycleStart = null
             }
@@ -165,11 +172,27 @@ class HostProtocolDispatcher(
     }
 
     private val deviceSessions = java.util.concurrent.ConcurrentHashMap<String, DeviceSessionState>()
+    private val activeOperationsBySerial = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val deviceProbePool = java.util.concurrent.Executors.newFixedThreadPool(8) { r ->
+        Thread(r, "cyvra-device-probe").apply { isDaemon = true }
+    }
 
     @Volatile
     private var activeSerial: String? = null
 
     fun isScanInFlight(serial: String): Boolean = licenseService.isScanInFlight(serial)
+
+    fun isOperationInFlight(serial: String): Boolean =
+        licenseService.isScanInFlight(serial) || activeOperationsBySerial.containsKey(serial)
+
+    private inline fun <T> withActiveOperation(serial: String, command: String, block: () -> T): T {
+        activeOperationsBySerial[serial] = command
+        return try {
+            block()
+        } finally {
+            activeOperationsBySerial.remove(serial, command)
+        }
+    }
 
     fun activeConcurrentScanCount(): Int = licenseService.activeConcurrentScanCount()
 
@@ -472,21 +495,38 @@ class HostProtocolDispatcher(
                 agentOrchestratorFor(client).pruneDisconnected(activeAuthorizedSerials)
             }
 
-            okResponse(
-                request,
-                buildJsonObject {
-                    put("adbAvailable", true)
-                    put(
-                        "devices",
-                        JsonArray(devices.map { descriptor ->
+            val deviceObjects = if (devices.size <= 1) {
+                devices.map { descriptor ->
+                    connectedDevice(
+                        client = client,
+                        descriptor = descriptor,
+                        probeAgent = probeAgent && (targetSerial == null || targetSerial == descriptor.serial),
+                        deployAgent = deployAgent && (targetSerial == null || targetSerial == descriptor.serial),
+                    )
+                }
+            } else {
+                // Parallel per-device inspection across all connected bench slots (no sequential pile-up)
+                val futures = devices.map { descriptor ->
+                    java.util.concurrent.CompletableFuture.supplyAsync(
+                        {
                             connectedDevice(
                                 client = client,
                                 descriptor = descriptor,
                                 probeAgent = probeAgent && (targetSerial == null || targetSerial == descriptor.serial),
                                 deployAgent = deployAgent && (targetSerial == null || targetSerial == descriptor.serial),
                             )
-                        }),
+                        },
+                        deviceProbePool,
                     )
+                }
+                futures.map { it.join() }
+            }
+
+            okResponse(
+                request,
+                buildJsonObject {
+                    put("adbAvailable", true)
+                    put("devices", JsonArray(deviceObjects))
                 },
             )
         } catch (error: Exception) {
@@ -516,9 +556,9 @@ class HostProtocolDispatcher(
         if ((probeAgent || deployAgent) && descriptor.state == "device") {
             try {
                 val orchestrator = agentOrchestratorFor(client)
-                // Avoid hammering ADB on a device that is actively running a diagnostic scan;
-                // reuse its cached session immediately during parallel multi-device scans.
-                val session = if (isScanInFlight(descriptor.serial)) {
+                // Avoid hammering ADB on a device actively executing Scan/AppScan/Sanitize/Verify;
+                // reuse its cached session immediately during parallel multi-device operations.
+                val session = if (isOperationInFlight(descriptor.serial)) {
                     orchestrator.getSession(descriptor.serial)
                 } else {
                     orchestrator.ensureAgentReady(descriptor.serial)
@@ -957,6 +997,79 @@ class HostProtocolDispatcher(
 
         val deviceLifecycleId = WorkstationSessionOrchestrator.deviceLifecycleIdFor(scan.deviceDescriptor.serial)
         val requestedType = request.stringPayload("reportType")?.uppercase()
+
+        if (requestedType == HostPdfReportWriter.TYPE_OPERATOR_ATTESTATION) {
+            val checklist = state.checklistRecord
+                ?: return errorResponse(
+                    request = request,
+                    code = "ATTESTATION_NOT_RECORDED",
+                    message = "No Operator Physical Attestation has been recorded for device '${scan.deviceDescriptor.serial}' yet.",
+                )
+            val opId = request.stringPayload(KEY_OPERATOR_ID)
+                ?: checklist.results.firstOrNull()?.operatorId
+                ?: scan.report.header.operatorId
+            val attPdf = runCatching {
+                pdfReportWriter.writeOperatorAttestationPdf(
+                    serial = scan.deviceDescriptor.serial,
+                    deviceLifecycleId = deviceLifecycleId,
+                    scan = scan,
+                    checklist = checklist,
+                    operatorId = opId,
+                ).also { state.attestationPdfArtifact = it }
+            }.getOrElse { err ->
+                return errorResponse(
+                    request = request,
+                    code = REPORT_WRITE_FAILED,
+                    message = err.message ?: "Failed to generate Operator Physical Attestation PDF",
+                )
+            }
+            return okResponse(
+                request,
+                buildJsonObject {
+                    put("reportId", checklist.checklistId)
+                    put("reportType", HostPdfReportWriter.TYPE_OPERATOR_ATTESTATION)
+                    put(KEY_SERIAL, scan.deviceDescriptor.serial)
+                    put("sessionUuid", scan.sessionUuid)
+                    put("deviceLifecycleId", deviceLifecycleId)
+                    put("format", "pdf")
+                    put("pdfPath", attPdf.pdfPath)
+                    put("pdfFileName", attPdf.fileName)
+                    put("pdfSha256", attPdf.pdfSha256)
+                    put("attestationPdfPath", attPdf.pdfPath)
+                    put("attestationPdfFileName", attPdf.fileName)
+                    put("attestationPdfSha256", attPdf.pdfSha256)
+                    put("artifactsWritten", true)
+                },
+            )
+        }
+
+        if (requestedType == HostPdfReportWriter.TYPE_DEVICE_CLOSURE) {
+            val closurePdf = state.closurePdfArtifact
+                ?: return errorResponse(
+                    request = request,
+                    code = "CLOSURE_REPORT_UNAVAILABLE",
+                    message = "No Device Closure Report exists yet for device '${scan.deviceDescriptor.serial}'. Complete post-reset verification first.",
+                )
+            return okResponse(
+                request,
+                buildJsonObject {
+                    put("reportId", state.lifecycleResult?.finalReport?.header?.reportId ?: scan.report.header.reportId)
+                    put("reportType", HostPdfReportWriter.TYPE_DEVICE_CLOSURE)
+                    put(KEY_SERIAL, scan.deviceDescriptor.serial)
+                    put("sessionUuid", scan.sessionUuid)
+                    put("deviceLifecycleId", deviceLifecycleId)
+                    put("format", "pdf")
+                    put("pdfPath", closurePdf.pdfPath)
+                    put("pdfFileName", closurePdf.fileName)
+                    put("pdfSha256", closurePdf.pdfSha256)
+                    put("closurePdfPath", closurePdf.pdfPath)
+                    put("closurePdfFileName", closurePdf.fileName)
+                    put("closurePdfSha256", closurePdf.pdfSha256)
+                    put("artifactsWritten", true)
+                },
+            )
+        }
+
         val hwPdf = runCatching {
             if (requestedType == HostPdfReportWriter.TYPE_APP_SCAN) {
                 state.hwScanPdfArtifact
@@ -982,9 +1095,11 @@ class HostProtocolDispatcher(
                     ).also { state.appScanPdfArtifact = it }
             }
         }.getOrNull()
+        val attestationPdf = state.attestationPdfArtifact?.takeIf { it.sessionUuid == scan.sessionUuid }
+        val closurePdf = state.closurePdfArtifact?.takeIf { it.sessionUuid == scan.sessionUuid }
         val primaryPdf = when (requestedType) {
             HostPdfReportWriter.TYPE_APP_SCAN -> appPdf
-            else -> hwPdf ?: appPdf
+            else -> closurePdf ?: hwPdf ?: appPdf
         }
 
         val debitApplied = licenseService.debitForSession(scan.sessionUuid)
@@ -1012,6 +1127,8 @@ class HostProtocolDispatcher(
                 }
                 hwPdf?.let { put("hwPdfPath", it.pdfPath) }
                 appPdf?.let { put("appPdfPath", it.pdfPath) }
+                attestationPdf?.let { put("attestationPdfPath", it.pdfPath) }
+                closurePdf?.let { put("closurePdfPath", it.pdfPath) }
                 put("artifactsWritten", true)
                 put(
                     "manifest",
@@ -1387,13 +1504,15 @@ class HostProtocolDispatcher(
             ?: DEFAULT_OPERATOR_ID
 
         val result = try {
-            orchestrator.completeSanitizationLifecycle(
-                start = start,
-                operatorId = operatorId,
-                operatorAcknowledged = true,
-                operatorConfirmationPhrase = phrase,
-                reconnectedTargetSerial = targetSerial,
-            )
+            withActiveOperation(targetSerial, "SANITIZE_AUTHORIZE") {
+                orchestrator.completeSanitizationLifecycle(
+                    start = start,
+                    operatorId = operatorId,
+                    operatorAcknowledged = true,
+                    operatorConfirmationPhrase = phrase,
+                    reconnectedTargetSerial = targetSerial,
+                )
+            }
         } catch (error: Exception) {
             return errorResponse(
                 request = request,
@@ -1442,7 +1561,20 @@ class HostProtocolDispatcher(
 
         val debitApplied = false
         val verification = result.verificationResult
-        state.sanitizedDisconnected = true
+        // CRITICAL FIX (v2.3.0): NEVER permanently close/disconnect the device session when
+        // sanitization was blocked by a resolvable prerequisite (BLOCKED_NOT_ELIGIBLE) or
+        // while awaiting post-reboot verification! Only disconnect once verified/closed.
+        val wipeTriggered = execution.isSuccess || execution.executionStatus == "TRIGGER_OUTCOME_INDETERMINATE"
+        if (wipeTriggered && result.successClaimed) {
+            state.sanitizedDisconnected = true
+            state.awaitingPostRebootVerification = false
+        } else if (wipeTriggered) {
+            state.awaitingPostRebootVerification = true
+            state.sanitizedDisconnected = false
+        } else {
+            state.sanitizedDisconnected = false
+        }
+
         return okResponse(
             request,
             buildJsonObject {
@@ -1474,7 +1606,8 @@ class HostProtocolDispatcher(
                 put("certificateId", certificate?.header?.reportId ?: "")
                 put("debitApplied", debitApplied)
                 put("scansRemaining", licenseService.getLicense().scansRemaining)
-                put("sessionDisconnected", true)
+                put("sessionDisconnected", state.sanitizedDisconnected)
+                put("awaitingPostRebootVerification", state.awaitingPostRebootVerification)
                 put("blockReasons", stringArray(result.blockReasons))
                 put("decision", "D-1 OUTCOME B: destructive trigger remains hardware-gated")
                 auditPdf?.let {
@@ -1684,12 +1817,17 @@ class HostProtocolDispatcher(
                     put("deviceAdminActive", prereq.deviceAdminActive)
                     put("accountCount", prereq.accountCount)
                     put("accountProviders", stringArray(prereq.accountProviders))
+                    put("frpAccountCount", prereq.frpAccountCount)
+                    put("frpAccountProviders", stringArray(prereq.frpAccountProviders))
+                    put("thirdPartyAccountCount", prereq.thirdPartyAccountCount)
+                    put("thirdPartyAccountProviders", stringArray(prereq.thirdPartyAccountProviders))
                     put("secondaryUserCount", prereq.secondaryUserCount)
                     put("canAutoProvisionDeviceOwner", prereq.canAutoProvisionDeviceOwner)
                     put("silentWipeReady", prereq.silentWipeReady)
                     put("assistedResetAvailable", prereq.assistedResetAvailable)
                     put("blockers", stringArray(prereq.blockers))
                     put("oemGuidance", stringArray(prereq.oemGuidance))
+                    prereq.lastDpmError?.let { put("lastDpmError", it) }
                 },
             )
         } catch (error: Exception) {
@@ -1707,13 +1845,16 @@ class HostProtocolDispatcher(
         val targetSerial = request.stringPayload(KEY_SERIAL)
             ?: activeSerial
             ?: return errorResponse(request, "SERIAL_REQUIRED", "SANITIZE_PROVISION_DEVICE_OWNER requires payload.serial")
+        val clearThirdParty = (request.payload["clearThirdPartyAccounts"] as? JsonPrimitive)?.booleanOrNull ?: true
 
         return try {
             val client = adbClientFor(adbBinary)
-            val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
-            val (ok, message) = wipe.provisionDeviceOwner()
-            cachedAgentOrchestrator?.removeSession(targetSerial)
-            val prereq = wipe.inspectPrerequisites()
+            val (ok, message, prereq) = withActiveOperation(targetSerial, "SANITIZE_PROVISION_DEVICE_OWNER") {
+                val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
+                val (provisioned, msg) = wipe.provisionDeviceOwner(clearThirdPartyAccounts = clearThirdParty)
+                cachedAgentOrchestrator?.removeSession(targetSerial)
+                Triple(provisioned, msg, wipe.inspectPrerequisites(if (provisioned) null else msg))
+            }
             okResponse(
                 request,
                 buildJsonObject {
@@ -1723,6 +1864,10 @@ class HostProtocolDispatcher(
                     put("deviceOwnerActive", prereq.deviceOwnerActive)
                     put("silentWipeReady", prereq.silentWipeReady)
                     put("accountCount", prereq.accountCount)
+                    put("frpAccountCount", prereq.frpAccountCount)
+                    put("frpAccountProviders", stringArray(prereq.frpAccountProviders))
+                    put("thirdPartyAccountCount", prereq.thirdPartyAccountCount)
+                    put("thirdPartyAccountProviders", stringArray(prereq.thirdPartyAccountProviders))
                     put("secondaryUserCount", prereq.secondaryUserCount)
                     put("oemGuidance", stringArray(prereq.oemGuidance))
                 },
@@ -1786,6 +1931,14 @@ class HostProtocolDispatcher(
             val client = adbClientFor(adbBinary)
             val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
             val outcome = wipe.triggerAssistedReset(mode)
+            if (outcome.initiated) {
+                deviceSessions[targetSerial]?.let { sessionState ->
+                    sessionState.assistedResetInitiated = true
+                    sessionState.assistedResetMode = outcome.mode
+                    sessionState.awaitingPostRebootVerification = true
+                    sessionState.sanitizedDisconnected = false
+                }
+            }
             okResponse(
                 request,
                 buildJsonObject {
@@ -1797,6 +1950,7 @@ class HostProtocolDispatcher(
                     put("nextSteps", stringArray(outcome.nextSteps))
                     put("sanitizationSuccessClaimed", false)
                     put("verificationRequired", true)
+                    put("awaitingPostRebootVerification", outcome.initiated)
                 },
             )
         } catch (error: Exception) {
@@ -1808,9 +1962,161 @@ class HostProtocolDispatcher(
         }
     }
 
-    /** SANITIZE_VERIFY reports the post-reset verification actually performed. */
+    /**
+     * SANITIZE_VERIFY reports post-reset verification.
+     *
+     * Supports two modes cleanly:
+     * 1. Legacy/snapshot mode (default when neither `liveReprobe` nor `operatorOobeConfirmed` is true):
+     *    returns the recorded verification result from the completed execution session (backward compatible).
+     * 2. Live Post-Reboot Closure mode (`liveReprobe = true` or `operatorOobeConfirmed = true`):
+     *    re-probes the live reconnected handset over ADB (boot reason, uptime, accounts, Device Owner
+     *    cleared, residual packages) OR records honest Operator OOBE Confirmation when factory reset
+     *    reset USB Debugging off, then generates the Device Closure Report PDF automatically.
+     */
     private fun sanitizeVerifyResponse(request: HostRequest): HostResponse {
         val state = sessionFor(request)
+        val liveReprobe = (request.payload["liveReprobe"] as? JsonPrimitive)?.booleanOrNull == true
+        val operatorOobeConfirmed = (request.payload["operatorOobeConfirmed"] as? JsonPrimitive)?.booleanOrNull == true
+
+        if (liveReprobe || operatorOobeConfirmed) {
+            val scan = state?.lastScan
+                ?: return errorResponse(
+                    request = request,
+                    code = "NO_SCAN_SESSION",
+                    message = "SANITIZE_VERIFY (live) requires a completed pre-sanitization scan for this device.",
+                )
+            val targetSerial = scan.deviceDescriptor.serial
+            serialOwnershipRefusal(request, "SANITIZE_VERIFY", targetSerial)?.let { return it }
+
+            val adbBinary = adbLocator.locate()
+                ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
+            val client = adbClientFor(adbBinary)
+            val opId = request.stringPayload(KEY_OPERATOR_ID)
+                ?: state.lifecycleStart?.preRecord?.operatorId
+                ?: scan.report.header.operatorId
+            val operationId = state.lifecycleResult?.executionResult?.operationId
+                ?: state.lifecycleStart?.session?.operationId
+                ?: "PURGE-OP-${scan.sessionUuid.take(8).uppercase()}"
+
+            val liveSnapshot = withActiveOperation(targetSerial, "SANITIZE_VERIFY") {
+                cyvra.mobile.host.sanitization.HostVerificationProvider(client, targetSerial).verifyLivePostReset(
+                    operationId = operationId,
+                    sessionUuid = scan.sessionUuid,
+                    operatorOobeConfirmed = operatorOobeConfirmed,
+                    operatorId = opId,
+                )
+            }
+
+            val deviceLifecycleId = WorkstationSessionOrchestrator.deviceLifecycleIdFor(targetSerial)
+            val verification = liveSnapshot.verificationResult
+            val closureEligible = liveSnapshot.verificationMethod == "ADB_LIVE_POST_RESET" ||
+                liveSnapshot.verificationMethod == "OPERATOR_OOBE_CONFIRMED"
+
+            // Update stored lifecycle result if one exists so GET_FINAL_REPORT also reflects verified closure
+            val updatedLifecycle = state.lifecycleResult?.let { prior ->
+                val exec = prior.executionResult
+                val preRec = state.lifecycleStart?.preRecord
+                if (exec != null && preRec != null) {
+                    val outcome = cyvra.mobile.core.deriveSanitizationLifecycleOutcome(exec, verification)
+                    val docPrefix = if (outcome == cyvra.mobile.core.SanitizationLifecycleOutcome.EXECUTED_VERIFIED) "CYVRA-CERT" else "CYVRA-CLOSE"
+                    val cert = reportEngine.generateSanitizationCertificate(
+                        certificateId = "$docPrefix-${java.time.Year.now().value}-${java.util.UUID.randomUUID().toString().take(6).uppercase()}",
+                        operatorId = opId,
+                        preRecord = preRec,
+                        executionResult = exec,
+                        verificationResult = verification,
+                        limitations = verification.limitations,
+                        verificationReportReference = scan.report.header.reportId,
+                        evidenceProvenance = scan.report.applicationInventory?.collectionMethods?.distinct() ?: emptyList(),
+                        conflicts = scan.report.applicationInventory?.conflicts ?: emptyList(),
+                    )
+                    prior.copy(
+                        verificationResult = verification,
+                        finalReport = cert,
+                        finalReportJson = reportEngine.exportToJson(cert),
+                        finalReportMarkdown = reportEngine.renderMarkdown(cert),
+                        successClaimed = cert.sanitizationSuccessClaimed,
+                    )
+                } else {
+                    prior.copy(verificationResult = verification)
+                }
+            }
+            if (updatedLifecycle != null) {
+                state.lifecycleResult = updatedLifecycle
+            }
+
+            val closurePdf = if (closureEligible) {
+                runCatching {
+                    pdfReportWriter.writeDeviceClosurePdf(
+                        serial = targetSerial,
+                        deviceLifecycleId = deviceLifecycleId,
+                        scan = scan,
+                        lifecycleResult = state.lifecycleResult,
+                        liveSnapshot = liveSnapshot,
+                        operatorId = opId,
+                        checklist = state.checklistRecord,
+                        attestationPdfArtifact = state.attestationPdfArtifact,
+                        assistedResetMode = state.assistedResetMode,
+                    ).also { state.closurePdfArtifact = it }
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            if (closureEligible) {
+                state.awaitingPostRebootVerification = false
+                state.sanitizedDisconnected = true
+            }
+
+            return okResponse(
+                request,
+                buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("sessionUuid", scan.sessionUuid)
+                    put("deviceLifecycleId", deviceLifecycleId)
+                    put("status", verification.status.name)
+                    put("verificationMethod", liveSnapshot.verificationMethod)
+                    put("postResetStateDetected", verification.postResetStateDetected)
+                    put(
+                        "userDataInaccessible",
+                        verification.userDataInaccessible?.let { JsonPrimitive(it) } ?: JsonNull,
+                    )
+                    put("setupWizardDetected", verification.setupWizardDetected)
+                    put(
+                        "residualTotalPackages",
+                        verification.residualTotalPackages?.let { JsonPrimitive(it) } ?: JsonNull,
+                    )
+                    put(
+                        "residualThirdPartyPackages",
+                        verification.residualThirdPartyPackages?.let { JsonPrimitive(it) } ?: JsonNull,
+                    )
+                    put(
+                        "residualCyvraPackages",
+                        verification.residualCyvraPackages?.let { JsonPrimitive(it) } ?: JsonNull,
+                    )
+                    liveSnapshot.bootReason?.let { put("bootReason", it) }
+                    liveSnapshot.uptimeSeconds?.let { put("uptimeSeconds", it.toInt()) }
+                    liveSnapshot.postAccountCount?.let { put("postAccountCount", it) }
+                    liveSnapshot.deviceOwnerCleared?.let { put("deviceOwnerCleared", it) }
+                    put("assuranceLevel", verification.assuranceLevel)
+                    put("notes", verification.notes)
+                    put("limitations", stringArray(verification.limitations))
+                    put("successClaimed", state.lifecycleResult?.successClaimed ?: (verification.status.name == "VERIFIED"))
+                    put("closureReportGenerated", closurePdf != null)
+                    put("attestationIncluded", state.checklistRecord != null)
+                    put("sessionClosed", closureEligible)
+                    closurePdf?.let {
+                        put("pdfPath", it.pdfPath)
+                        put("pdfFileName", it.fileName)
+                        put("pdfSha256", it.pdfSha256)
+                        put("closurePdfPath", it.pdfPath)
+                        put("closurePdfFileName", it.fileName)
+                        put("closurePdfSha256", it.pdfSha256)
+                    }
+                },
+            )
+        }
+
         val result = state?.lifecycleResult
             ?: return errorResponse(
                 request = request,
@@ -2133,6 +2439,17 @@ class HostProtocolDispatcher(
         val updated = (submission as ChecklistSubmission.Accepted).record
         state.checklistRecord = updated
 
+        val deviceLifecycleId = WorkstationSessionOrchestrator.deviceLifecycleIdFor(scan.deviceDescriptor.serial)
+        val attestationPdf = runCatching {
+            pdfReportWriter.writeOperatorAttestationPdf(
+                serial = scan.deviceDescriptor.serial,
+                deviceLifecycleId = deviceLifecycleId,
+                scan = scan,
+                checklist = updated,
+                operatorId = operatorId,
+            ).also { state.attestationPdfArtifact = it }
+        }.getOrNull()
+
         return okResponse(
             request,
             buildJsonObject {
@@ -2141,6 +2458,12 @@ class HostProtocolDispatcher(
                 put("deviceIdentifier", updated.deviceIdentifier)
                 put("source", TechnicianCheckResult.OPERATOR_SOURCE)
                 put("recordedAt", recordedAt)
+                put("attestationReportGenerated", attestationPdf != null)
+                attestationPdf?.let {
+                    put("attestationPdfPath", it.pdfPath)
+                    put("attestationPdfFileName", it.fileName)
+                    put("attestationPdfSha256", it.pdfSha256)
+                }
                 put(
                     "results",
                     JsonArray(

@@ -4,6 +4,7 @@ import android.app.admin.DeviceAdminReceiver
 import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 
 /**
@@ -106,8 +107,19 @@ class SanitizationAdmin : DeviceAdminReceiver() {
         }
 
         return try {
-            Log.w(TAG, "wipe requested (isDeviceOwner=$isDO, isAdminActive=$isAdmin) - no confirmation, no undo")
-            manager.wipeData(0)
+            Log.w(TAG, "wipe requested (isDeviceOwner=$isDO, isAdminActive=$isAdmin, sdk=${Build.VERSION.SDK_INT}) - no confirmation, no undo")
+            if (isDO && Build.VERSION.SDK_INT >= 34) {
+                try {
+                    // Android 14–16 (API 34–36) official Device Owner full-device factory wipe API
+                    manager.wipeDevice(0)
+                } catch (_: NoSuchMethodError) {
+                    @Suppress("DEPRECATION")
+                    manager.wipeData(0)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                manager.wipeData(0)
+            }
             WipeAttemptResult(
                 triggered = true,
                 status = "WIPED_TRIGGERED",

@@ -465,3 +465,199 @@
   color: #059669;
   font-weight: 500;
 }
+
+/* v2.3.0 Optional badge, stamped seal preview, summary bar & per-check defect notes */
+.badge-optional {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.badge-stamped {
+  background: #065f46;
+  color: #ffffff;
+  border: 1px solid #047857;
+  letter-spacing: 0.04em;
+}
+
+.attestation-seal-card {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+  background: #f8fafc;
+  border: 1.5px solid #a7f3d0;
+  border-radius: 10px;
+  padding: 16px 20px;
+  margin-bottom: 18px;
+}
+
+.official-stamp-preview {
+  min-width: 265px;
+  border: 2.5px double #065f46;
+  border-radius: 8px;
+  background: #ecfdf5;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.official-stamp-preview.is-amber {
+  border-color: #b45309;
+  background: #fffbeb;
+}
+
+.stamp-ribbon {
+  background: #065f46;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 4px 10px;
+  text-align: center;
+}
+
+.official-stamp-preview.is-amber .stamp-ribbon {
+  background: #b45309;
+}
+
+.stamp-headline {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: #065f46;
+  padding: 10px 12px 4px 12px;
+  text-align: center;
+}
+
+.official-stamp-preview.is-amber .stamp-headline {
+  color: #b45309;
+}
+
+.stamp-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 12px 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  color: #1e293b;
+  text-align: center;
+}
+
+.seal-download-info {
+  flex: 1;
+  min-width: 260px;
+}
+
+.seal-download-info h3 {
+  margin: 0 0 6px 0;
+  font-size: 15px;
+  color: #0f172a;
+}
+
+.seal-download-info p {
+  margin: 0 0 8px 0;
+  font-size: 12.5px;
+  color: #475569;
+}
+
+.seal-file-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.seal-sha {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  background: #e2e8f0;
+  color: #334155;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.seal-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.attestation-summary-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+}
+
+.attestation-counters {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.att-counter.is-pass strong {
+  color: #059669;
+}
+
+.att-counter.is-fail strong {
+  color: #dc2626;
+}
+
+.att-counter.is-remaining strong {
+  color: #2563eb;
+}
+
+.check-note-input {
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+.check-note-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  background: #ffffff;
+}
+
+.attestation-declaration {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+}
+
+.declaration-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12.5px;
+  color: #334155;
+  cursor: pointer;
+}
+
+.declaration-checkbox input {
+  margin-top: 2px;
+}
+
+.submit-btn-group {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}

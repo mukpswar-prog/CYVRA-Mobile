@@ -21,7 +21,7 @@ data class ReportHeader(
     val reportId: String,               // e.g. CYVRA-R1-2026-XXXXX or CYVRA-CERT-2026-XXXXX
     val reportTitle: String,
     val generatedAt: String = java.time.Instant.now().toString(),
-    val applicationVersion: String = "2.2.3",
+    val applicationVersion: String = "2.3.0",
     val operatorId: String,
     val sessionUuid: String,
     val organization: String = "CYVORIQ Solutions",

@@ -16,7 +16,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 5
-        versionName = "2.2.3"
+        versionName = "2.3.0"
     }
 
     val signingMode = (project.findProperty("cyvra.signing.mode") as? String)?.trim()?.lowercase()

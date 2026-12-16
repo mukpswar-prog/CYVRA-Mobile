@@ -1,7 +1,7 @@
 {
     "$schema":  "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName":  "CYVRA Mobile",
-    "version":  "2.2.3",
+    "version": "2.3.0",
     "identifier":  "in.co.cyvra.mobile",
     "build":  {
                   "frontendDist":  "../dist",

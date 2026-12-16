@@ -360,7 +360,7 @@ class SanitizationBroadcastReceiverTest {
         assertEquals(DispatchResult.HANDSHAKE_ACK, result)
         assertEquals("cyvra-agent-handshake.json", writtenFile)
         assertTrue(writtenData.orEmpty().contains("\"status\":\"READY\""))
-        assertTrue(writtenData.orEmpty().contains("\"agentVersion\":\"2.2.3\""))
+        assertTrue(writtenData.orEmpty().contains("\"agentVersion\":\"2.3.0\""))
         assertTrue(writtenData.orEmpty().contains("\"sessionUuid\":\"test-session-1234\""))
         assertEquals(writtenData, resultData)
     }

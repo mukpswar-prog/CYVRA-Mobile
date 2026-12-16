@@ -514,4 +514,190 @@ describe("App desktop scan-to-seal workflow", () => {
     const slot1DownloadBtn = screen.getByLabelText("Download Report for CYVRA.01");
     await waitFor(() => expect(slot1DownloadBtn).not.toBeDisabled(), { timeout: 10_000 });
   }, 45_000);
+
+  it("provides dedicated Sanitization & OEM page, Parallel Scan All toolbar, optional Attestation with stamped PDF, and removes Step 4 from Inspection", async () => {
+    const sentCommands: Array<{ command: string; payload: Record<string, unknown> }> = [];
+
+    getVersionMock.mockResolvedValue("2.3.0");
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: { command?: string; payload?: string }) => {
+        if (cmd === "get_host_info") {
+          return {
+            connected: true,
+            protocolVersion: "1.0",
+            requestId: "init-230",
+            hostVersion: "2.3.0",
+          };
+        }
+        if (cmd === "get_device_state") {
+          return {
+            connectionState: "READY",
+            usbState: "CONNECTED",
+            adbState: "AUTHORIZED",
+            adbAvailable: true,
+            readyToScan: true,
+            statusMessage: "Ready",
+            operatorActionRequired: null,
+            device: { serial: "R9BN3015NQJ", state: "device", model: "SM_A107F" },
+          };
+        }
+        if (cmd === "send_host_command") {
+          const hostCmd = args?.command ?? "";
+          const parsedPayload = JSON.parse(args?.payload ?? "{}") as Record<string, unknown>;
+          sentCommands.push({ command: hostCmd, payload: parsedPayload });
+
+          if (hostCmd === "GET_PREFLIGHT") {
+            return hostEnvelope("GET_PREFLIGHT", "OK", { readyToScan: true });
+          }
+          if (hostCmd === "GET_CONNECTED_DEVICES") {
+            return hostEnvelope("GET_CONNECTED_DEVICES", "OK", {
+              adbAvailable: true,
+              devices: [
+                {
+                  serial: "R9BN3015NQJ",
+                  state: "authorized",
+                  model: "SM_A107F",
+                  make: "samsung",
+                  opaqueReference: "DEV-6101A913",
+                },
+                {
+                  serial: "AEFAWOYLEME6HI8T",
+                  state: "authorized",
+                  model: "CPH2693",
+                  make: "OPPO",
+                  opaqueReference: "DEV-B9E493F7",
+                },
+              ],
+            });
+          }
+          if (hostCmd === "GET_LICENSE_STATE") {
+            return hostEnvelope("GET_LICENSE_STATE", "OK", {
+              present: true,
+              status: "VALID",
+              scansRemaining: 5,
+            });
+          }
+          if (hostCmd === "RUN_SCAN") {
+            const serial = String(parsedPayload.serial ?? "");
+            return hostEnvelope("RUN_SCAN", "OK", {
+              sessionUuid: `sess-${serial}`,
+              serial,
+              enumerationCompleteness: "COMPLETE",
+              packageCount: 30,
+            });
+          }
+          if (hostCmd === "SANITIZE_CHECK_PREREQUISITES") {
+            const serial = String(parsedPayload.serial ?? "");
+            return hostEnvelope("SANITIZE_CHECK_PREREQUISITES", "OK", {
+              serial,
+              manufacturer: serial === "R9BN3015NQJ" ? "samsung" : "OPPO",
+              model: serial === "R9BN3015NQJ" ? "SM-A107F" : "CPH2693",
+              androidVersion: serial === "R9BN3015NQJ" ? "11" : "16",
+              apiLevel: serial === "R9BN3015NQJ" ? 30 : 36,
+              oemSkin: serial === "R9BN3015NQJ" ? "Samsung One UI" : "ColorOS V16.0.0",
+              agentInstalled: true,
+              agentVersion: "2.3.0",
+              deviceOwnerActive: false,
+              deviceAdminActive: false,
+              accountCount: serial === "R9BN3015NQJ" ? 0 : 7,
+              accountProviders: serial === "R9BN3015NQJ" ? [] : ["Google (3)", "Telegram (1)"],
+              frpAccountCount: serial === "R9BN3015NQJ" ? 0 : 3,
+              frpAccountProviders: serial === "R9BN3015NQJ" ? [] : ["Google (3)"],
+              thirdPartyAccountCount: serial === "R9BN3015NQJ" ? 0 : 4,
+              thirdPartyAccountProviders: serial === "R9BN3015NQJ" ? [] : ["Telegram (1)", "WPS Office (1)"],
+              secondaryUserCount: 0,
+              canAutoProvisionDeviceOwner: serial === "R9BN3015NQJ",
+              silentWipeReady: false,
+              assistedResetAvailable: true,
+              blockers: [],
+              oemGuidance: ["Zero-touch ready when 0 FRP accounts exist."],
+            });
+          }
+          if (hostCmd === "GET_CHECKLIST") {
+            return hostEnvelope("GET_CHECKLIST", "OK", {
+              expectedCount: 1,
+              outcomes: ["PASSED", "FAILED", "NOT_PERFORMED", "UNRESOLVED"],
+              checks: [
+                {
+                  id: "PHY-001",
+                  domain: "Physical Casing",
+                  item: "Enclosure and Chassis Integrity",
+                  priority: "P1",
+                  whyNotAutomatable: "Physical visual check.",
+                },
+              ],
+              progress: { expectedCount: 1, answeredCount: 0, complete: false },
+            });
+          }
+          if (hostCmd === "RECORD_CHECKLIST") {
+            return hostEnvelope("RECORD_CHECKLIST", "OK", {
+              checklistId: "CHK-230",
+              recordedAt: "2026-12-16T06:00:00Z",
+              attestationReportGenerated: true,
+              attestationPdfPath: "C:\\Users\\User\\Downloads\\CYVRA\\CYVRA_004_DEV-6101A913_OPERATOR_ATTESTATION.pdf",
+              attestationPdfFileName: "CYVRA_004_DEV-6101A913_OPERATOR_ATTESTATION.pdf",
+              attestationPdfSha256: "abcdef0123456789abcdef0123456789",
+              progress: { expectedCount: 1, answeredCount: 1, complete: true },
+            });
+          }
+        }
+        return "{}";
+      },
+    );
+
+    render(<App />);
+
+    // 1. Confusing Step 4 ("Device sanitization & universal reset") is no longer rendered in Inspection
+    await screen.findByText("Scan All (2)", {}, { timeout: 10_000 });
+    expect(screen.queryByText(/Device sanitization & universal reset/i)).not.toBeInTheDocument();
+
+    // 2. Clicking Parallel "Scan All (2)" triggers concurrent RUN_SCAN for BOTH phones!
+    fireEvent.click(screen.getByText("Scan All (2)"));
+    await waitFor(
+      () => {
+        const scanned = sentCommands
+          .filter((c) => c.command === "RUN_SCAN")
+          .map((c) => c.payload.serial);
+        expect(scanned).toContain("R9BN3015NQJ");
+        expect(scanned).toContain("AEFAWOYLEME6HI8T");
+      },
+      { timeout: 10_000 },
+    );
+
+    // 3. Dedicated "Sanitization & OEM" top-level page isolates per-device state cleanly:
+    //    CYVRA.02 (OPPO) shows 3 FRP accounts & Action Required; switching to CYVRA.01 (Samsung) shows 0 FRP Accounts (Clean)
+    fireEvent.click(screen.getByRole("button", { name: /Sanitization & OEM/i }));
+    expect(
+      await screen.findByText(/Sanitization & Multi-OEM Control Center/i, {}, { timeout: 10_000 }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(/3 FRP Account\(s\): Google \(3\)/i, {}, { timeout: 10_000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/ACTION REQUIRED FROM OPERATOR \(CYVRA\.02\)/i)).toBeInTheDocument();
+
+    // Switch slot chip to CYVRA.01 (Samsung) and verify zero cross-device bleed
+    fireEvent.click(screen.getByRole("button", { name: /CYVRA\.01/i }));
+    expect(await screen.findByText(/0 FRP Accounts \(Clean\)/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+
+    // 4. Dedicated "Operator Attestation" page shows Optional Workflow + defect note input
+    fireEvent.click(screen.getByRole("button", { name: /Operator Attestation/i }));
+    expect(await screen.findByText(/Optional Workflow/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+    const noteInput = await screen.findByLabelText("Observation note for PHY-001", {}, { timeout: 10_000 });
+    fireEvent.change(noteInput, { target: { value: "Minor hairline scratch on back cover" } });
+    fireEvent.click(screen.getByTitle("Mark PHY-001 as PASSED"));
+    fireEvent.click(screen.getByLabelText("Record Attestation for CYVRA.01"));
+
+    await waitFor(
+      () =>
+        expect(
+          sentCommands.some(
+            (c) =>
+              c.command === "RECORD_CHECKLIST" &&
+              JSON.stringify(c.payload).includes("Minor hairline scratch on back cover"),
+          ),
+        ).toBe(true),
+      { timeout: 10_000 },
+    );
+    expect(await screen.findByText(/Download Attested PDF Report/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+  }, 45_000);
 });
