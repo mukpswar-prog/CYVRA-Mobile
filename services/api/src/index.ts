@@ -19,6 +19,7 @@ import { adminRoutes } from "./admin";
 import { activationRoutes } from "./activation";
 import { entitlementRoutes } from "./entitlement";
 import { evidenceRoutes } from "./evidence";
+import { intelligenceRoutes } from "./intelligence";
 import { licenceRequestRoutes } from "./licenceRequests";
 import { licenseRoutes } from "./license";
 import { reportRoutes } from "./reports";
@@ -312,6 +313,9 @@ app.route("/v1", entitlementRoutes);
 // `/v1` prefix as the entitlement read so both live on the customer surface
 // and neither is mistaken for part of the desktop activation protocol.
 app.route("/v1", licenceRequestRoutes);
+
+// v3.0.0 Privacy-Safe Fleet OEM Intelligence & AI Troubleshooting Copilot
+app.route("/v1", intelligenceRoutes);
 
 app.post("/auth/logout", async (c) => {
   const db = c.get("db");

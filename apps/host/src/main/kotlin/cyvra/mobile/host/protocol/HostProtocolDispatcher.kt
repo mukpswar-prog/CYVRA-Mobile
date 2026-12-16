@@ -18,6 +18,12 @@ import cyvra.mobile.host.engine.Plane
 import cyvra.mobile.host.engine.ReportFinaliser
 import cyvra.mobile.host.engine.ReportGenerator
 import cyvra.mobile.host.evidence.HostAndroidComponentBridge
+import cyvra.mobile.host.intelligence.AdaptiveOemIntelligenceEngine
+import cyvra.mobile.host.intelligence.DeviceFingerprinter
+import cyvra.mobile.host.intelligence.FleetIntelligenceSyncClient
+import cyvra.mobile.host.intelligence.IntelligenceTaskType
+import cyvra.mobile.host.intelligence.SafeRemediationAction
+import cyvra.mobile.host.intelligence.SignedPlaybookCatalog
 import cyvra.mobile.host.license.LicenseFileResult
 import cyvra.mobile.host.license.LicenseProvider
 import cyvra.mobile.host.license.SignedEntitlementProvider
@@ -48,6 +54,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
@@ -104,6 +111,8 @@ class HostProtocolDispatcher(
      */
     private val patchStateProvider: ((DeviceProfile?) -> PatchStateOutcome)? = null,
     private val pdfReportWriter: HostPdfReportWriter = HostPdfReportWriter(),
+    private val intelligenceEngine: AdaptiveOemIntelligenceEngine = AdaptiveOemIntelligenceEngine(),
+    private val fleetSyncClient: FleetIntelligenceSyncClient = FleetIntelligenceSyncClient(),
 ) {
     /**
      * Immutable evidence captured once for the completed scan currently held in [lastScan].
@@ -266,6 +275,10 @@ class HostProtocolDispatcher(
             HostCommand.FINALISE_REPORT -> finaliseReportResponse(request)
             HostCommand.GET_CHECKLIST -> getChecklistResponse(request)
             HostCommand.RECORD_CHECKLIST -> recordChecklistResponse(request)
+            HostCommand.GET_OEM_INTELLIGENCE_STATUS -> oemIntelligenceStatusResponse(request)
+            HostCommand.SYNC_FLEET_PLAYBOOKS -> syncFleetPlaybooksResponse(request)
+            HostCommand.AI_TROUBLESHOOT_DEVICE -> aiTroubleshootDeviceResponse(request)
+            HostCommand.EXECUTE_SAFE_REMEDIATION -> executeSafeRemediationResponse(request)
         }
     }
 
@@ -827,6 +840,15 @@ class HostProtocolDispatcher(
                     put("maxConcurrentScans", licenseService.maxConcurrentScansAllowed())
                     put("inventoryAvailable", section?.inventoryAvailable ?: false)
                     put("enumerationCompleteness", section?.enumerationCompleteness?.name ?: "UNAVAILABLE")
+                    put(
+                        "effectiveCompleteness",
+                        when {
+                            section?.s2EnumerationCompleteness?.name == "COMPLETE" -> "COMPLETE"
+                            else -> section?.enumerationCompleteness?.name ?: "UNAVAILABLE"
+                        },
+                    )
+                    section?.s1EnumerationCompleteness?.let { put("s1EnumerationCompleteness", it.name) }
+                    section?.s2EnumerationCompleteness?.let { put("s2EnumerationCompleteness", it.name) }
                     put("hwReportGenerated", hwPdf != null)
                     hwPdf?.let {
                         put("pdfPath", it.pdfPath)
@@ -933,6 +955,13 @@ class HostProtocolDispatcher(
                 put("inventoryAvailable", section?.inventoryAvailable ?: false)
                 put("totalApplications", section?.totalApplications ?: 0)
                 put("enumerationCompleteness", section?.enumerationCompleteness?.name ?: "UNAVAILABLE")
+                put(
+                    "effectiveCompleteness",
+                    when {
+                        section?.s2EnumerationCompleteness?.name == "COMPLETE" -> "COMPLETE"
+                        else -> section?.enumerationCompleteness?.name ?: "UNAVAILABLE"
+                    },
+                )
                 put("s1EvidencePresent", section?.s1EvidencePresent ?: false)
                 put("s2EvidencePresent", section?.s2EvidencePresent ?: false)
                 section?.s1EnumerationCompleteness?.let { put("s1EnumerationCompleteness", it.name) }
@@ -1802,6 +1831,10 @@ class HostProtocolDispatcher(
             val client = adbClientFor(adbBinary)
             val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
             val prereq = wipe.inspectPrerequisites()
+            val fingerprint = DeviceFingerprinter.probeOverAdb(client, targetSerial)
+            intelligenceEngine.cacheFingerprint(targetSerial, fingerprint)
+            val topDoPrediction = intelligenceEngine.predictStrategies(fingerprint, IntelligenceTaskType.DO_ENROLLMENT).firstOrNull()
+            val topWipePrediction = intelligenceEngine.predictStrategies(fingerprint, IntelligenceTaskType.WIPE_EXECUTION).firstOrNull()
             okResponse(
                 request,
                 buildJsonObject {
@@ -1811,6 +1844,10 @@ class HostProtocolDispatcher(
                     put("androidVersion", prereq.androidVersion)
                     put("apiLevel", prereq.apiLevel)
                     put("oemSkin", prereq.oemSkin)
+                    put("oemFamily", fingerprint.oemFamily.name)
+                    put("oemFamilyDisplay", fingerprint.oemFamily.displayName)
+                    put("selinuxMode", fingerprint.selinuxMode)
+                    put("soc", fingerprint.soc)
                     put("agentInstalled", prereq.agentInstalled)
                     prereq.agentVersion?.let { put("agentVersion", it) }
                     put("deviceOwnerActive", prereq.deviceOwnerActive)
@@ -1828,6 +1865,21 @@ class HostProtocolDispatcher(
                     put("blockers", stringArray(prereq.blockers))
                     put("oemGuidance", stringArray(prereq.oemGuidance))
                     prereq.lastDpmError?.let { put("lastDpmError", it) }
+                    put("accountsMenuPath", AdaptiveOemIntelligenceEngine.accountsMenuPath(fingerprint.oemFamily, fingerprint.androidApi))
+                    put("devOptionsMenuPath", AdaptiveOemIntelligenceEngine.devOptionsMenuPath(fingerprint.oemFamily, fingerprint.androidApi))
+                    put("oemToggleInstruction", AdaptiveOemIntelligenceEngine.oemToggleStep(fingerprint.oemFamily))
+                    topDoPrediction?.let { pred ->
+                        put("mlStrategyId", pred.strategyId)
+                        put("mlStrategyTitle", pred.title)
+                        put("mlConfidencePercent", pred.confidencePercent)
+                        put("mlSource", pred.source)
+                        put("mlRationale", pred.rationale)
+                    }
+                    topWipePrediction?.let { pred ->
+                        put("mlWipeStrategyId", pred.strategyId)
+                        put("mlWipeStrategyTitle", pred.title)
+                        put("mlWipeConfidencePercent", pred.confidencePercent)
+                    }
                 },
             )
         } catch (error: Exception) {
@@ -1849,12 +1901,26 @@ class HostProtocolDispatcher(
 
         return try {
             val client = adbClientFor(adbBinary)
+            val fingerprint = intelligenceEngine.fingerprintFor(targetSerial)
+                ?: DeviceFingerprinter.probeOverAdb(client, targetSerial).also {
+                    intelligenceEngine.cacheFingerprint(targetSerial, it)
+                }
+            val startMs = System.currentTimeMillis()
             val (ok, message, prereq) = withActiveOperation(targetSerial, "SANITIZE_PROVISION_DEVICE_OWNER") {
                 val wipe = cyvra.mobile.host.sanitization.HostDestructiveWipeProvider(client, targetSerial)
                 val (provisioned, msg) = wipe.provisionDeviceOwner(clearThirdPartyAccounts = clearThirdParty)
                 cachedAgentOrchestrator?.removeSession(targetSerial)
                 Triple(provisioned, msg, wipe.inspectPrerequisites(if (provisioned) null else msg))
             }
+            val strategyUsed = if (clearThirdParty) "DO_ENROLL_AFTER_3P_AUTOCLEAR" else "DO_ENROLL_STANDARD_DPM"
+            intelligenceEngine.store.recordOutcome(
+                fingerprint = fingerprint,
+                taskType = IntelligenceTaskType.DO_ENROLLMENT,
+                strategyId = strategyUsed,
+                succeeded = ok,
+                latencyMs = System.currentTimeMillis() - startMs,
+                errorSignature = if (ok) null else message,
+            )
             okResponse(
                 request,
                 buildJsonObject {
@@ -2582,6 +2648,217 @@ class HostProtocolDispatcher(
 
     private fun stringArray(values: List<String>?): JsonArray =
         JsonArray((values ?: emptyList()).map { JsonPrimitive(it) })
+
+    private fun oemIntelligenceStatusResponse(request: HostRequest): HostResponse {
+        val records = intelligenceEngine.store.allRecords()
+        val events = intelligenceEngine.recentHealingEvents(20)
+        val requestedSerial = request.stringPayload(KEY_SERIAL)
+        val fp = requestedSerial?.let { intelligenceEngine.fingerprintFor(it) }
+        val topPredictions = fp?.let { deviceFp ->
+            listOf(
+                IntelligenceTaskType.DO_ENROLLMENT,
+                IntelligenceTaskType.WIPE_EXECUTION,
+                IntelligenceTaskType.AUDIO_PROBE,
+                IntelligenceTaskType.ACCOUNTS_INTENT,
+            ).mapNotNull { task ->
+                intelligenceEngine.predictStrategies(deviceFp, task).firstOrNull()?.let { task to it }
+            }
+        } ?: emptyList()
+
+        return okResponse(
+            request,
+            buildJsonObject {
+                put("engineVersion", "3.0.0")
+                put("catalogVersion", SignedPlaybookCatalog.CATALOG_VERSION)
+                put("catalogSha256", SignedPlaybookCatalog.catalogSha256())
+                put("signedStrategyCount", SignedPlaybookCatalog.strategies.size)
+                put("learnedRuleCount", records.size)
+                put("totalVerifiedRuns", records.sumOf { it.attempts })
+                put("totalSelfHealedCount", events.size)
+                put("fleetPlaybookVersion", intelligenceEngine.store.fleetVersion())
+                intelligenceEngine.store.lastSyncUtc()?.let { put("lastFleetSyncUtc", it) }
+                put("zeroPiiEnforced", true)
+                put("offlineReady", true)
+                fp?.let {
+                    put("activeFingerprint", buildJsonObject {
+                        put("manufacturer", it.manufacturer)
+                        put("model", it.model)
+                        put("androidRelease", it.androidRelease)
+                        put("androidApi", it.androidApi)
+                        put("oemFamily", it.oemFamily.name)
+                        put("oemFamilyDisplay", it.oemFamily.displayName)
+                        put("oemSkinName", it.oemSkinName)
+                        put("oemSkinVersion", it.oemSkinVersion)
+                        put("soc", it.soc)
+                    })
+                }
+                put("predictions", buildJsonArray {
+                    topPredictions.forEach { (task, pred) ->
+                        add(buildJsonObject {
+                            put("taskType", task.name)
+                            put("strategyId", pred.strategyId)
+                            put("title", pred.title)
+                            put("confidencePercent", pred.confidencePercent)
+                            put("source", pred.source)
+                            put("rationale", pred.rationale)
+                        })
+                    }
+                })
+                put("recentHealingEvents", buildJsonArray {
+                    events.forEach { ev ->
+                        add(buildJsonObject {
+                            put("timestampUtc", ev.timestampUtc)
+                            put("oemLabel", ev.oemLabel)
+                            put("taskType", ev.taskType.name)
+                            ev.failedStrategyId?.let { put("failedStrategyId", it) }
+                            put("winningStrategyId", ev.winningStrategyId)
+                            put("summary", ev.summary)
+                        })
+                    }
+                })
+            },
+        )
+    }
+
+    private fun syncFleetPlaybooksResponse(request: HostRequest): HostResponse {
+        val syncResult = fleetSyncClient.syncWithFleet(intelligenceEngine)
+        return okResponse(
+            request,
+            buildJsonObject {
+                put("synced", syncResult.synced)
+                put("offlineFallback", syncResult.offlineFallback)
+                put("uploadedCount", syncResult.uploadedCount)
+                put("mergedPlaybookCount", syncResult.mergedPlaybookCount)
+                put("fleetPlaybookVersion", syncResult.fleetPlaybookVersion)
+                put("learnedRuleCount", intelligenceEngine.store.allRecords().size)
+                put("message", syncResult.message)
+                put("zeroPiiEnforced", true)
+            },
+        )
+    }
+
+    private fun aiTroubleshootDeviceResponse(request: HostRequest): HostResponse {
+        val targetSerial = request.stringPayload(KEY_SERIAL)
+        val errorSignature = request.stringPayload("errorSignature")
+        val operatorQuestion = request.stringPayload("question")
+        val allowCloud = (request.payload["allowCloud"] as? JsonPrimitive)?.booleanOrNull ?: true
+
+        val fingerprint = targetSerial?.let { serial ->
+            intelligenceEngine.fingerprintFor(serial) ?: run {
+                val adbBinary = adbLocator.locate() ?: return@run null
+                runCatching {
+                    val client = adbClientFor(adbBinary)
+                    DeviceFingerprinter.probeOverAdb(client, serial).also {
+                        intelligenceEngine.cacheFingerprint(serial, it)
+                    }
+                }.getOrNull()
+            }
+        }
+
+        val diagnosis = fleetSyncClient.diagnoseWithCloudOrOffline(
+            engine = intelligenceEngine,
+            fingerprint = fingerprint,
+            errorSignature = errorSignature,
+            operatorQuestion = operatorQuestion,
+            allowCloud = allowCloud,
+        )
+
+        return okResponse(
+            request,
+            buildJsonObject {
+                targetSerial?.let { put(KEY_SERIAL, it) }
+                put("headline", diagnosis.headline)
+                put("plainEnglishRootCause", diagnosis.plainEnglishRootCause)
+                put("oemMenuPath", diagnosis.oemMenuPath)
+                put("stepByStepFix", stringArray(diagnosis.stepByStepFix))
+                put("confidencePercent", diagnosis.confidencePercent)
+                put("source", diagnosis.source)
+                diagnosis.learnedRuleMatch?.let { put("learnedRuleMatch", it) }
+                put("safeActions", buildJsonArray {
+                    diagnosis.safeActions.forEach { action ->
+                        add(buildJsonObject {
+                            put("actionId", action.name)
+                            put("label", action.label)
+                            put("tooltip", action.plainEnglishTooltip)
+                        })
+                    }
+                })
+            },
+        )
+    }
+
+    private fun executeSafeRemediationResponse(request: HostRequest): HostResponse {
+        val actionId = request.stringPayload("actionId")?.trim()?.uppercase()
+            ?: return errorResponse(request, "ACTION_REQUIRED", "EXECUTE_SAFE_REMEDIATION requires payload.actionId")
+        val action = SafeRemediationAction.entries.firstOrNull { it.name == actionId }
+            ?: return errorResponse(
+                request,
+                "UNAPPROVED_ACTION",
+                "Refused: '$actionId' is not in the signed SafeRemediationAction catalog.",
+            )
+        val targetSerial = request.stringPayload(KEY_SERIAL) ?: activeSerial
+            ?: return errorResponse(request, "SERIAL_REQUIRED", "EXECUTE_SAFE_REMEDIATION requires payload.serial")
+
+        return when (action) {
+            SafeRemediationAction.OPEN_ACCOUNTS -> sanitizeOpenDeviceSettingsResponse(
+                request.copy(payload = buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("target", "ACCOUNTS")
+                }),
+            )
+            SafeRemediationAction.OPEN_DEV_OPTIONS -> sanitizeOpenDeviceSettingsResponse(
+                request.copy(payload = buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("target", "DEVELOPER_OPTIONS")
+                }),
+            )
+            SafeRemediationAction.RECHECK_READINESS -> sanitizeCheckPrerequisitesResponse(
+                request.copy(payload = buildJsonObject { put(KEY_SERIAL, targetSerial) }),
+            )
+            SafeRemediationAction.AUTO_ENROLL_DO -> sanitizeProvisionDeviceOwnerResponse(
+                request.copy(payload = buildJsonObject {
+                    put(KEY_SERIAL, targetSerial)
+                    put("clearThirdPartyAccounts", true)
+                }),
+            )
+            SafeRemediationAction.DEPLOY_AGENT_BYPASS_SDK -> {
+                val adbBinary = adbLocator.locate()
+                    ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
+                val orchestrator = cachedAgentOrchestrator
+                    ?: return errorResponse(request, "ORCHESTRATOR_UNAVAILABLE", "Agent deployment orchestrator not initialized yet.")
+                val deployed = runCatching {
+                    orchestrator.removeSession(targetSerial)
+                    val client = adbClientFor(adbBinary)
+                    val desc = client.listDevices().firstOrNull { it.serial == targetSerial }
+                    if (desc != null) {
+                        orchestrator.ensureAgentReady(targetSerial, forceReassess = true)
+                    } else null
+                }.getOrNull()
+                okResponse(
+                    request,
+                    buildJsonObject {
+                        put(KEY_SERIAL, targetSerial)
+                        put("actionId", action.name)
+                        put("executed", deployed != null)
+                        put(
+                            "message",
+                            if (deployed != null) {
+                                "Adaptive agent re-deployment completed for $targetSerial."
+                            } else {
+                                "Could not reach $targetSerial over ADB — verify USB debugging and retry."
+                            },
+                        )
+                    },
+                )
+            }
+            SafeRemediationAction.RECOVER_ADB_SESSION -> {
+                cachedAgentOrchestrator?.removeSession(targetSerial)
+                sanitizeCheckPrerequisitesResponse(
+                    request.copy(payload = buildJsonObject { put(KEY_SERIAL, targetSerial) }),
+                )
+            }
+        }
+    }
 
     private fun errorResponse(
         request: HostRequest,

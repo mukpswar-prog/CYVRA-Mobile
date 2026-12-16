@@ -33,6 +33,13 @@ interface PackageMetadataSource {
 
     /** Device API level at collection time; null when not established. */
     fun deviceApiLevel(): Int?
+
+    /**
+     * True when the host Android app holds full primary-profile package visibility
+     * (e.g., API < 30 or QUERY_ALL_PACKAGES granted for sideloaded enterprise agents).
+     * Defaults to false so visibility-restricted collectors remain strictly FILTERED.
+     */
+    fun hasFullPackageVisibility(): Boolean = false
 }
 
 /**
@@ -192,11 +199,22 @@ class S1ApplicationInventoryCollector(
             )
         }
 
-        limitations += VISIBILITY_LIMITATION
+        val fullVisibility = try {
+            source.hasFullPackageVisibility()
+        } catch (_: Exception) {
+            false
+        }
+        if (!fullVisibility) {
+            limitations += VISIBILITY_LIMITATION
+        }
         val applications = uniqueNames.map { packageName -> recordFor(packageName, apiLevel) }
 
         return evidence(
-            completeness = ApplicationEnumerationCompleteness.FILTERED,
+            completeness = if (fullVisibility) {
+                ApplicationEnumerationCompleteness.COMPLETE
+            } else {
+                ApplicationEnumerationCompleteness.FILTERED
+            },
             applications = applications,
             apiLevel = apiLevel,
             limitations = limitations,

@@ -77,6 +77,12 @@ enum class HostCommand {
      * four-plane attribution rule exists to prevent.
      */
     RECORD_CHECKLIST,
+
+    // v3.0.0 Adaptive ML & AI OEM Intelligence + Fleet Learning + Safe Remediation
+    GET_OEM_INTELLIGENCE_STATUS,
+    SYNC_FLEET_PLAYBOOKS,
+    AI_TROUBLESHOOT_DEVICE,
+    EXECUTE_SAFE_REMEDIATION,
 }
 
 enum class HostResponseStatus {

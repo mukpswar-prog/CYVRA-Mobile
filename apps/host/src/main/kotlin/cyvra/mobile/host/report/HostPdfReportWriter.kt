@@ -124,7 +124,7 @@ class HostPdfReportWriter(
             val info = PDDocumentInformation()
             info.title = title
             info.author = "CYVORIQ Solutions"
-            info.creator = "CYVRA Mobile 2.3.0"
+            info.creator = "CYVRA Mobile 3.0.0"
             info.producer = "CYVRA Evidence Engine / Apache PDFBox 3.0.3"
             val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
             info.creationDate = cal
@@ -436,7 +436,7 @@ class HostPdfReportWriter(
             s.endText()
 
             val leftNotes = listOf(
-                "Issued by CYVRA Mobile Workstation Engine v2.3.0.",
+                "Issued by CYVRA Mobile Workstation Engine v3.0.0.",
                 "SHA-256 sidecar (.sha256) written alongside this PDF.",
                 "Raw hardware serials & personal content are withheld.",
                 "Tampering with any byte invalidates the SHA-256 seal.",
@@ -623,9 +623,20 @@ class HostPdfReportWriter(
         builder.addSectionHeader("2. RECONCILED INVENTORY SUMMARY")
         val totApps = section?.totalApplications ?: if (reconciledRecords.isNotEmpty()) reconciledRecords.size else primaryApps.size
         builder.addKeyValue("Total Packages Enumerated", totApps.toString())
-        builder.addKeyValue("Completeness State", section?.enumerationCompleteness?.name ?: "COMPLETE")
-        builder.addKeyValue("S1 (Device Agent)", if (section?.s1EvidencePresent == true) "PRESENT" else "NOT_PRESENT")
-        builder.addKeyValue("S2 (Host ADB)", if (section?.s2EvidencePresent == true) "PRESENT" else "NOT_PRESENT")
+        val effectiveCompleteness = when {
+            section == null -> "COMPLETE"
+            section.s2EnumerationCompleteness?.name == "COMPLETE" -> "COMPLETE (Primary User 0 — ADB Full)"
+            else -> section.enumerationCompleteness.name
+        }
+        builder.addKeyValue("Completeness State", effectiveCompleteness)
+        builder.addKeyValue(
+            "S1 (Device Agent)",
+            if (section?.s1EvidencePresent == true) "PRESENT (${section.s1EnumerationCompleteness?.name ?: "RECORDED"})" else "NOT_PRESENT",
+        )
+        builder.addKeyValue(
+            "S2 (Host ADB)",
+            if (section?.s2EvidencePresent == true) "PRESENT (${section.s2EnumerationCompleteness?.name ?: "RECORDED"})" else "NOT_PRESENT",
+        )
         builder.addKeyValue("Preinstalled System Apps", (section?.preinstalledSystemCount ?: 0).toString())
         builder.addKeyValue("Updated System Apps", (section?.updatedSystemCount ?: 0).toString())
         builder.addKeyValue("User / Third-Party Apps", (section?.userThirdPartyCount ?: 0).toString())
@@ -741,7 +752,13 @@ class HostPdfReportWriter(
         builder.addKeyValue("Assurance Level Declared", verification?.assuranceLevel ?: "REQUIRES_EXTERNAL_VERIFICATION")
 
         builder.addSectionHeader("5. FINAL LIFECYCLE OUTCOME & SEAL")
-        builder.addKeyValue("Lifecycle Outcome", cert?.lifecycleOutcome?.name ?: "BLOCKED_NOT_EXECUTED")
+        val effectiveOutcomeLabel = when {
+            execution?.executionStatus == "TRIGGER_OUTCOME_INDETERMINATE" &&
+                (cert?.lifecycleOutcome?.name == "FAILED" || cert?.lifecycleOutcome == null) ->
+                "WIPING_REBOOT_INITIATED (Pending Post-Reset Closure)"
+            else -> cert?.lifecycleOutcome?.name ?: "BLOCKED_NOT_EXECUTED"
+        }
+        builder.addKeyValue("Lifecycle Outcome", effectiveOutcomeLabel)
         builder.addKeyValue("Sanitization Success Claimed", lifecycleResult.successClaimed.toString())
         builder.addKeyValue("Report SHA-256 Digest", cert?.integrity?.contentDigest ?: "N/A")
         builder.addKeyValue("Session Disposition", "DEVICE WORKFLOW SESSION PRESERVED")

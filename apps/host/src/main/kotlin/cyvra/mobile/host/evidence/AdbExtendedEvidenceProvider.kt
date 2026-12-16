@@ -212,15 +212,116 @@ class AdbExtendedEvidenceProvider(
     )
 
     // ------------------------------------------------------------------ audio
+    // Adaptive Multi-Strategy Audio Probe (v3.0.0):
+    // Android 12-16 (ColorOS, One UI, HyperOS, Pixel) enforces SELinux on /proc/asound
+    // causing `Permission denied` errors even when audio hardware is healthy.
+    // Cascade: dumpsys audio -> dumpsys media.audio_flinger -> ls /proc/asound.
 
-    private fun audio() = listOf(
-        param("AUD-001", "AUDIO", "Speaker playback path", "ls /proc/asound",
-            { out -> if (out.isNotBlank()) "sound card interface present" else null },
-            "/proc/asound is absent; no ALSA interface exposed"),
-        param("AUD-003", "AUDIO", "Microphone input path", "ls /proc/asound",
-            { out -> if (out.isNotBlank()) "sound card interface present" else null },
-            "/proc/asound is absent; no ALSA interface exposed"),
-    )
+    private fun audio(): List<DeviceParameter> {
+        val dumpsysAudio = adbClient.runShell(serial, "dumpsys audio")
+        val audioOut = if (dumpsysAudio.isSuccess) dumpsysAudio.stdout else ""
+
+        val speakerFromAudio = parseSpeakerPathFromDumpsysAudio(audioOut)
+        val micFromAudio = parseMicPathFromDumpsysAudio(audioOut)
+
+        val flingerOut = if (speakerFromAudio == null || micFromAudio == null) {
+            val flinger = adbClient.runShell(serial, "dumpsys media.audio_flinger")
+            if (flinger.isSuccess) flinger.stdout else ""
+        } else ""
+
+        val speakerFromFlinger = speakerFromAudio ?: parseAudioFlingerPath(flingerOut, isInput = false)
+        val micFromFlinger = micFromAudio ?: parseAudioFlingerPath(flingerOut, isInput = true)
+
+        val speakerParam = when {
+            speakerFromAudio != null -> DeviceParameter(
+                id = "AUD-001",
+                domain = "AUDIO",
+                label = "Speaker playback path",
+                result = EvidenceFieldResult(
+                    value = speakerFromAudio,
+                    status = EvidenceStatus.AVAILABLE,
+                    source = "ADB",
+                    reason = "measured by: dumpsys audio (adaptive Android 8-16 audio probe)",
+                ),
+            )
+            speakerFromFlinger != null -> DeviceParameter(
+                id = "AUD-001",
+                domain = "AUDIO",
+                label = "Speaker playback path",
+                result = EvidenceFieldResult(
+                    value = speakerFromFlinger,
+                    status = EvidenceStatus.AVAILABLE,
+                    source = "ADB",
+                    reason = "measured by: dumpsys media.audio_flinger (adaptive audio HAL probe)",
+                ),
+            )
+            else -> param("AUD-001", "AUDIO", "Speaker playback path", "ls /proc/asound",
+                { out -> if (out.isNotBlank()) "sound card interface present" else null },
+                "Audio playback path not exposed by dumpsys audio, AudioFlinger, or /proc/asound")
+        }
+
+        val micParam = when {
+            micFromAudio != null -> DeviceParameter(
+                id = "AUD-003",
+                domain = "AUDIO",
+                label = "Microphone input path",
+                result = EvidenceFieldResult(
+                    value = micFromAudio,
+                    status = EvidenceStatus.AVAILABLE,
+                    source = "ADB",
+                    reason = "measured by: dumpsys audio (adaptive Android 8-16 audio probe)",
+                ),
+            )
+            micFromFlinger != null -> DeviceParameter(
+                id = "AUD-003",
+                domain = "AUDIO",
+                label = "Microphone input path",
+                result = EvidenceFieldResult(
+                    value = micFromFlinger,
+                    status = EvidenceStatus.AVAILABLE,
+                    source = "ADB",
+                    reason = "measured by: dumpsys media.audio_flinger (adaptive audio HAL probe)",
+                ),
+            )
+            else -> param("AUD-003", "AUDIO", "Microphone input path", "ls /proc/asound",
+                { out -> if (out.isNotBlank()) "sound card interface present" else null },
+                "Microphone input path not exposed by dumpsys audio, AudioFlinger, or /proc/asound")
+        }
+
+        return listOf(speakerParam, micParam)
+    }
+
+    private fun parseSpeakerPathFromDumpsysAudio(out: String): String? {
+        if (out.isBlank()) return null
+        val lower = out.lowercase()
+        val hasSpeaker = lower.contains("speaker") || lower.contains("stream_music") || lower.contains("audio_device_out")
+        if (!hasSpeaker) return null
+        val mutedLine = out.lines().firstOrNull { it.contains("mMasterMute=", ignoreCase = true) }?.trim()
+        val state = if (mutedLine?.contains("true", ignoreCase = true) == true) "AudioService speaker path active (muted)" else "AudioService speaker output path active"
+        return state
+    }
+
+    private fun parseMicPathFromDumpsysAudio(out: String): String? {
+        if (out.isBlank()) return null
+        val lower = out.lowercase()
+        val hasMic = lower.contains("mic") || lower.contains("audio_device_in") || lower.contains("recording") || lower.contains("stream_voice_call")
+        if (!hasMic) return null
+        return "AudioService microphone input path registered"
+    }
+
+    private fun parseAudioFlingerPath(out: String, isInput: Boolean): String? {
+        if (out.isBlank()) return null
+        val lower = out.lowercase()
+        return if (isInput) {
+            if (lower.contains("input thread") || lower.contains("recordthread") || lower.contains("audio_device_in")) {
+                "AudioFlinger HAL input path present"
+            } else null
+        } else {
+            if (lower.contains("output thread") || lower.contains("mixerthread") || lower.contains("audio_device_out")) {
+                "AudioFlinger HAL playback path present"
+            } else null
+        }
+    }
 
     // ------------------------------------------------------------------ sensors
 

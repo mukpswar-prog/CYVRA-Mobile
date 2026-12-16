@@ -162,7 +162,7 @@ class ComponentEvidenceReceiver : BroadcastReceiver() {
         }
 
         return AndroidComponentEvidencePayload(
-            componentVersion = "2.3.0",
+            componentVersion = "3.0.0",
             collectedAt = collectedAt,
             source = "ANDROID_COMPONENT",
             deviceLifecycleId = deviceLifecycleId,

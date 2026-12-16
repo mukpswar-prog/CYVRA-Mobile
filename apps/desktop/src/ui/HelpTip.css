@@ -1,0 +1,139 @@
+/* Plain-English Hover Tooltips & Accessible "?" Toggletips (WCAG 1.4.13) */
+
+.cyv-helptip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin-left: 0.35rem;
+}
+
+.cyv-helptip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 0.7rem;
+  font-weight: 800;
+  line-height: 1;
+  cursor: help;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.cyv-helptip-btn:hover,
+.cyv-helptip-btn:focus-visible {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+  outline: 2px solid #ea580c;
+  outline-offset: 2px;
+}
+
+.cyv-helptip-card {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  z-index: 90;
+  width: 280px;
+  max-width: 80vw;
+  padding: 0.65rem 0.8rem;
+  border-radius: 10px;
+  background: #0f172a;
+  color: #f8fafc;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  text-align: left;
+  font-weight: 400;
+  line-height: 1.45;
+  white-space: normal;
+  pointer-events: auto;
+}
+
+.cyv-helptip-align-center {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.cyv-helptip-align-left {
+  left: 0;
+}
+
+.cyv-helptip-align-right {
+  right: 0;
+}
+
+.cyv-helptip-heading {
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #fdba74;
+  margin-bottom: 0.22rem;
+}
+
+.cyv-helptip-body {
+  display: block;
+  font-size: 0.74rem;
+  color: #e2e8f0;
+}
+
+/* Pure CSS Plain-English Hover Tooltip for any button/badge carrying [data-tip] */
+[data-tip] {
+  position: relative;
+}
+
+[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%) translateY(4px);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 80;
+  width: max-content;
+  max-width: 270px;
+  padding: 0.45rem 0.65rem;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.24);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+[data-tip-pos="bottom"]::after {
+  bottom: auto;
+  top: calc(100% + 8px);
+  transform: translateX(-50%) translateY(-4px);
+}
+
+[data-tip-pos="bottom"]:hover::after,
+[data-tip-pos="bottom"]:focus-visible::after {
+  transform: translateX(-50%) translateY(0);
+}
+
+[data-tip-pos="right"]::after {
+  left: auto;
+  right: 0;
+  transform: translateY(4px);
+}
+
+[data-tip-pos="right"]:hover::after,
+[data-tip-pos="right"]:focus-visible::after {
+  transform: translateY(0);
+}

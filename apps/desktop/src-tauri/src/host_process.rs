@@ -1621,6 +1621,19 @@ mod host_command_bridge_tests {
                 "{command} must be accepted by the bridge"
             );
         }
+
+        // v3.0.0 Adaptive OEM Intelligence & Safe Remediation commands
+        for command in [
+            "GET_OEM_INTELLIGENCE_STATUS",
+            "SYNC_FLEET_PLAYBOOKS",
+            "AI_TROUBLESHOOT_DEVICE",
+            "EXECUTE_SAFE_REMEDIATION",
+        ] {
+            assert!(
+                validate_command_name(command).is_ok(),
+                "{command} must be accepted by the bridge"
+            );
+        }
     }
 
     /// `GET_LICENSE_STATE` stamps the same envelope every other command does:

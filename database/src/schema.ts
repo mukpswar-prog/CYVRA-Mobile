@@ -814,9 +814,39 @@ export const payments = pgTable(
   ],
 );
 
+export const oemPlaybookTelemetry = pgTable(
+  "oem_playbook_telemetry",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    compositeKey: text("composite_key").notNull(),
+    oemFamily: text("oem_family").notNull(),
+    manufacturer: text("manufacturer").notNull(),
+    modelFamily: text("model_family").notNull(),
+    androidApi: integer("android_api").notNull(),
+    oemSkinMajor: integer("oem_skin_major").notNull().default(0),
+    taskType: text("task_type").notNull(),
+    strategyId: text("strategy_id").notNull(),
+    errorSignature: text("error_signature").notNull().default("NONE"),
+    successes: integer("successes").notNull().default(0),
+    failures: integer("failures").notNull().default(0),
+    avgLatencyMs: integer("avg_latency_ms").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("uq_oem_playbook_composite_key").on(table.compositeKey),
+    index("idx_oem_playbook_family_task").on(table.oemFamily, table.taskType),
+  ],
+);
+
 export type ReportRow = typeof reports.$inferSelect;
 export type ReportManifestRow = typeof reportManifests.$inferSelect;
 export type MobileSerialRow = typeof mobileSerials.$inferSelect;
 export type StaffOperatorRow = typeof staffOperators.$inferSelect;
 export type PaymentRow = typeof payments.$inferSelect;
 export type AuditEventRow = typeof auditEvents.$inferSelect;
+export type OemPlaybookTelemetryRow = typeof oemPlaybookTelemetry.$inferSelect;
