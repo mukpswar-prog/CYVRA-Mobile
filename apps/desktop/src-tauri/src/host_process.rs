@@ -1628,6 +1628,7 @@ mod host_command_bridge_tests {
             "SYNC_FLEET_PLAYBOOKS",
             "AI_TROUBLESHOOT_DEVICE",
             "EXECUTE_SAFE_REMEDIATION",
+            "SET_OPERATOR_CONTEXT",
         ] {
             assert!(
                 validate_command_name(command).is_ok(),

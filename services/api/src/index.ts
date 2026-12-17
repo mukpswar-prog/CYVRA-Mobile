@@ -21,6 +21,7 @@ import { entitlementRoutes } from "./entitlement";
 import { evidenceRoutes } from "./evidence";
 import { intelligenceRoutes } from "./intelligence";
 import { licenceRequestRoutes } from "./licenceRequests";
+import { operatorAuthRoutes } from "./operatorAuth";
 import { licenseRoutes } from "./license";
 import { reportRoutes } from "./reports";
 import type { Env } from "./env";
@@ -316,6 +317,9 @@ app.route("/v1", licenceRequestRoutes);
 
 // v3.0.0 Privacy-Safe Fleet OEM Intelligence & AI Troubleshooting Copilot
 app.route("/v1", intelligenceRoutes);
+
+// v3.0.0 Customer Company Profile & 12-Hour Technician Shift OTP Authorization
+app.route("/v1", operatorAuthRoutes);
 
 app.post("/auth/logout", async (c) => {
   const db = c.get("db");

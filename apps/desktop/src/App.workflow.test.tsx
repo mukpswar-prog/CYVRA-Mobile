@@ -31,10 +31,45 @@ function hostEnvelope(
   });
 }
 
+function verifiedOperatorSession() {
+  const now = Date.now();
+  const approvedAtUtc = new Date(now - 5 * 60_000).toISOString();
+  const expiresAtUtc = new Date(now + 12 * 60 * 60_000).toISOString();
+  return {
+    activated: true,
+    registeredEmailMasked: "op**@orgaano.com",
+    shiftValidityHours: 12,
+    companyProfile: {
+      companyName: "Orgaano Pvt. Ltd.",
+      facilityLocation: "Bengaluru Processing Hub",
+      branchCode: "BLR-01",
+      registrationId: "ISO-27001-99",
+    },
+    activeShift: {
+      approvalRef: "OP-2026-ORGA01",
+      companyName: "Orgaano Pvt. Ltd.",
+      facilityLocation: "Bengaluru Processing Hub",
+      branchCode: "BLR-01",
+      registrationId: "ISO-27001-99",
+      technicianName: "Rajesh Kumar",
+      employeeId: "EMP-1042",
+      role: "Senior Diagnostics Technician",
+      shiftBatchRef: "SHIFT-A",
+      registeredEmailMasked: "op**@orgaano.com",
+      approvedAtUtc,
+      expiresAtUtc,
+    },
+    offline: false,
+  };
+}
+
 describe("App desktop scan-to-seal workflow", () => {
   it("describes the six-stage workflow and actual step unlock rules in Help", async () => {
     getVersionMock.mockResolvedValue("1.1.0");
     invokeMock.mockImplementation(async (cmd: string, args?: { command?: string }) => {
+      if (cmd === "operator_get_session") {
+        return verifiedOperatorSession();
+      }
       if (cmd === "get_host_info") {
         return {
           workstationName: "CYVRA-WS",
@@ -49,6 +84,9 @@ describe("App desktop scan-to-seal workflow", () => {
       }
       if (cmd === "send_host_command") {
         const hostCmd = args?.command ?? "";
+        if (hostCmd === "SET_OPERATOR_CONTEXT") {
+          return hostEnvelope("SET_OPERATOR_CONTEXT", "OK", { active: true });
+        }
         if (hostCmd === "GET_PREFLIGHT") {
           return hostEnvelope("GET_PREFLIGHT", "OK", { readyToScan: true });
         }
@@ -73,7 +111,9 @@ describe("App desktop scan-to-seal workflow", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
+    const deviceScanTab = screen.getByRole("button", { name: /^4\s*Device Scan$/i });
+    await waitFor(() => expect(deviceScanTab).not.toBeDisabled());
+    fireEvent.click(deviceScanTab);
 
     expect(
       await screen.findByText(
@@ -82,11 +122,14 @@ describe("App desktop scan-to-seal workflow", () => {
     ).toBeInTheDocument();
   }, 20_000);
 
-  it("exposes Operator ID on Step 6 (Download) to unblock FINALISE_REPORT and clears sealed state on a new scan", async () => {
+  it("pre-fills verified Operator ID on Step 6 (Download) for FINALISE_REPORT and clears sealed state on a new scan", async () => {
     let scanShouldSucceed = true;
     getVersionMock.mockResolvedValue("1.1.0");
     invokeMock.mockImplementation(
       async (cmd: string, args?: { command?: string; payload?: string }) => {
+        if (cmd === "operator_get_session") {
+          return verifiedOperatorSession();
+        }
         if (cmd === "get_host_info") {
           return {
             workstationName: "CYVRA-WS",
@@ -101,6 +144,9 @@ describe("App desktop scan-to-seal workflow", () => {
         }
         if (cmd === "send_host_command") {
           const hostCmd = args?.command ?? "";
+          if (hostCmd === "SET_OPERATOR_CONTEXT") {
+            return hostEnvelope("SET_OPERATOR_CONTEXT", "OK", { active: true });
+          }
           if (hostCmd === "GET_PREFLIGHT") {
             return hostEnvelope("GET_PREFLIGHT", "OK", { readyToScan: true });
           }
@@ -144,13 +190,15 @@ describe("App desktop scan-to-seal workflow", () => {
     );
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
+    const deviceScanTab = screen.getByRole("button", { name: /^4\s*Device Scan$/i });
+    await waitFor(() => expect(deviceScanTab).not.toBeDisabled());
+    fireEvent.click(deviceScanTab);
 
     // Wait for host connection and serial adoption so "Scan phone" is enabled
     const runScanBtn = await screen.findByText("Scan phone");
     await waitFor(() => expect(runScanBtn).not.toBeDisabled());
 
-    // Run initial scan without entering Operator ID in Step 2
+    // Run initial scan using verified shift operator
     fireEvent.click(runScanBtn);
 
     // Wait for scan completion and navigate to Step 6 (Download)
@@ -160,15 +208,12 @@ describe("App desktop scan-to-seal workflow", () => {
       .closest("button")!;
     fireEvent.click(downloadStepTab);
 
-    // On Step 6, "Finalise and seal the report" is disabled while Operator ID is blank,
-    // and the Operator ID input is present directly on Step 6.
+    // On Step 6, verified operator from Step 1 is pre-populated and Finalise is ready
     const finaliseBtn = screen.getByText("Finalise and seal the report");
-    expect(finaliseBtn).toBeDisabled();
-
     const step6OperatorInput = screen.getByPlaceholderText(
       /Name or ID of the authorising operator/i,
     );
-    fireEvent.change(step6OperatorInput, { target: { value: "tech.operator@cyvoriq.com" } });
+    expect(step6OperatorInput).toHaveValue("Rajesh Kumar (EMP-1042)");
     expect(finaliseBtn).not.toBeDisabled();
 
     // Seal the report
@@ -198,6 +243,9 @@ describe("App desktop scan-to-seal workflow", () => {
     getVersionMock.mockResolvedValue("0.1.0");
     invokeMock.mockImplementation(
       async (cmd: string, args?: { command?: string; payload?: string }) => {
+        if (cmd === "operator_get_session") {
+          return verifiedOperatorSession();
+        }
         if (cmd === "get_host_info") {
           return {
             connected: true,
@@ -222,6 +270,10 @@ describe("App desktop scan-to-seal workflow", () => {
           const hostCmd = args?.command ?? "";
           const parsedPayload = JSON.parse(args?.payload ?? "{}") as Record<string, unknown>;
           sentCommands.push({ command: hostCmd, payload: parsedPayload });
+
+          if (hostCmd === "SET_OPERATOR_CONTEXT") {
+            return hostEnvelope("SET_OPERATOR_CONTEXT", "OK", { active: true });
+          }
 
           if (hostCmd === "GET_PREFLIGHT") {
             return hostEnvelope("GET_PREFLIGHT", "OK", { readyToScan: true });
@@ -280,7 +332,9 @@ describe("App desktop scan-to-seal workflow", () => {
     );
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
+    const deviceScanTab = screen.getByRole("button", { name: /^4\s*Device Scan$/i });
+    await waitFor(() => expect(deviceScanTab).not.toBeDisabled());
+    fireEvent.click(deviceScanTab);
 
     // Verify exact concise column headers and absence of Model / Make and Down-load columns
     expect((await screen.findAllByText("Hardware")).length).toBeGreaterThanOrEqual(2);
@@ -354,6 +408,9 @@ describe("App desktop scan-to-seal workflow", () => {
     getVersionMock.mockResolvedValue("0.1.0");
     invokeMock.mockImplementation(
       async (cmd: string, args?: { command?: string; payload?: string }) => {
+        if (cmd === "operator_get_session") {
+          return verifiedOperatorSession();
+        }
         if (cmd === "get_host_info") {
           return {
             connected: true,
@@ -454,7 +511,9 @@ describe("App desktop scan-to-seal workflow", () => {
     );
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
+    const deviceScanTab2 = screen.getByRole("button", { name: /^4\s*Device Scan$/i });
+    await waitFor(() => expect(deviceScanTab2).not.toBeDisabled());
+    fireEvent.click(deviceScanTab2);
 
     await screen.findByText(/LICENCE: ACTIVE/i, {}, { timeout: 10_000 });
     // Expand CYVRA.02 row to reveal per-device action buttons
@@ -519,12 +578,15 @@ describe("App desktop scan-to-seal workflow", () => {
     await waitFor(() => expect(slot1DownloadBtn).not.toBeDisabled(), { timeout: 10_000 });
   }, 45_000);
 
-  it("provides 6-page v3.0.0 navigation (Setup Guide + AI, Pre-Check OEM, Device Scan, Erase & Verify, Physical Check, Credit Ledger) with tooltips and zero bleed", async () => {
+  it("provides 7-page v3.0.0 navigation (Operator & Company, Setup Guide + AI, Pre-Check OEM, Device Scan, Erase & Verify, Physical Check, Credit Ledger) with tooltips and zero bleed", async () => {
     const sentCommands: Array<{ command: string; payload: Record<string, unknown> }> = [];
 
     getVersionMock.mockResolvedValue("3.0.0");
     invokeMock.mockImplementation(
       async (cmd: string, args?: { command?: string; payload?: string }) => {
+        if (cmd === "operator_get_session") {
+          return verifiedOperatorSession();
+        }
         if (cmd === "get_host_info") {
           return {
             connected: true,
@@ -693,34 +755,40 @@ describe("App desktop scan-to-seal workflow", () => {
 
     render(<App />);
 
-    // 1. Lands on Step 2 (Pre-Check OEM) BEFORE Device Scan, with Operator ID + Verify All Connected (2)
-    expect(await screen.findByText(/OEM Verification & Readiness Pre-Check/i, {}, { timeout: 10_000 })).toBeInTheDocument();
-    const verifyAllBtn = await screen.findByRole("button", { name: /Verify All Connected \(2\)/i }, { timeout: 10_000 });
-    fireEvent.click(verifyAllBtn);
-    expect((await screen.findAllByText(/96%/i, {}, { timeout: 10_000 })).length).toBeGreaterThanOrEqual(1);
+    // 1. Lands on Step 1 (Operator & Company) showing verified 12-hour shift, then opens Step 3 (Pre-Check OEM)
+    expect(await screen.findByText(/Operator & Company Authorization/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+    expect((await screen.findAllByText(/OP-2026-ORGA01/i, {}, { timeout: 10_000 })).length).toBeGreaterThanOrEqual(1);
 
-    // Verify all 6 top-level navigation tabs carry plain-English hover tooltips (title)
+    // Verify all 7 top-level navigation tabs carry plain-English hover tooltips (title)
     const navButtons = [
-      /^1\s*Setup Guide$/i,
-      /^2\s*Pre-Check \(OEM\)/i,
-      /^3\s*Device Scan$/i,
-      /^4\s*Erase & Verify/i,
-      /^5\s*Physical Check/i,
-      /^6\s*Credit Ledger$/i,
+      /^1\s*Operator & Company/i,
+      /^2\s*Setup Guide$/i,
+      /^3\s*Pre-Check \(OEM\)/i,
+      /^4\s*Device Scan$/i,
+      /^5\s*Erase & Verify/i,
+      /^6\s*Physical Check/i,
+      /^7\s*Credit Ledger$/i,
     ];
     for (const pattern of navButtons) {
       const btn = screen.getByRole("button", { name: pattern });
       expect(btn.getAttribute("title")).toBeTruthy();
     }
 
-    // 2. Step 1: Setup Guide + Self-Learning AI Troubleshooting Copilot
-    fireEvent.click(screen.getByRole("button", { name: /^1\s*Setup Guide$/i }));
+    // Open Step 3 (Pre-Check OEM) and verify all connected phones in parallel
+    fireEvent.click(screen.getByRole("button", { name: /^3\s*Pre-Check \(OEM\)/i }));
+    expect(await screen.findByText(/OEM Verification & Readiness Pre-Check/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+    const verifyAllBtn = await screen.findByRole("button", { name: /Verify All Connected \(2\)/i }, { timeout: 10_000 });
+    fireEvent.click(verifyAllBtn);
+    expect((await screen.findAllByText(/96%/i, {}, { timeout: 10_000 })).length).toBeGreaterThanOrEqual(1);
+
+    // 2. Step 2: Setup Guide + Self-Learning AI Troubleshooting Copilot
+    fireEvent.click(screen.getByRole("button", { name: /^2\s*Setup Guide$/i }));
     expect(await screen.findByText(/Universal Android Setup Guide & Self-Learning AI Assistant/i, {}, { timeout: 10_000 })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Ask CYVRA AI/i }));
     expect(await screen.findByText(/OEM USB Security Toggle Required/i, {}, { timeout: 10_000 })).toBeInTheDocument();
 
-    // 3. Step 3: Device Scan — Parallel Scan All (2) & Step 4 removed
-    fireEvent.click(screen.getByRole("button", { name: /^3\s*Device Scan$/i }));
+    // 3. Step 4: Device Scan — Parallel Scan All (2) & Step 4 removed
+    fireEvent.click(screen.getByRole("button", { name: /^4\s*Device Scan$/i }));
     await screen.findByText("Scan All (2)", {}, { timeout: 10_000 });
     expect(screen.queryByText(/Device sanitization & universal reset/i)).not.toBeInTheDocument();
 
@@ -736,8 +804,8 @@ describe("App desktop scan-to-seal workflow", () => {
       { timeout: 10_000 },
     );
 
-    // 4. Step 4: Erase & Verify isolates per-device state cleanly (CYVRA.02 vs CYVRA.01)
-    fireEvent.click(screen.getByRole("button", { name: /^4\s*Erase & Verify/i }));
+    // 4. Step 5: Erase & Verify isolates per-device state cleanly (CYVRA.02 vs CYVRA.01)
+    fireEvent.click(screen.getByRole("button", { name: /^5\s*Erase & Verify/i }));
     expect(
       await screen.findByText(/Sanitization & Multi-OEM Control Center/i, {}, { timeout: 10_000 }),
     ).toBeInTheDocument();
@@ -749,9 +817,11 @@ describe("App desktop scan-to-seal workflow", () => {
     fireEvent.click(screen.getByRole("button", { name: /CYVRA\.01/i }));
     expect(await screen.findByText(/0 FRP Accounts \(Clean\)/i, {}, { timeout: 10_000 })).toBeInTheDocument();
 
-    // 5. Step 5: Physical Check (Optional) — defect note + stamped PDF
-    fireEvent.click(screen.getByRole("button", { name: /^5\s*Physical Check/i }));
+    // 5. Step 6: Physical Check (Optional) — defect note + stamped PDF + NO duplicate Set Operator button
+    fireEvent.click(screen.getByRole("button", { name: /^6\s*Physical Check/i }));
     expect(await screen.findByText(/Optional Workflow/i, {}, { timeout: 10_000 })).toBeInTheDocument();
+    expect(screen.queryByText(/Set Operator/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Active Technician/i)).not.toBeInTheDocument();
     const noteInput = await screen.findByLabelText("Observation note for PHY-001", {}, { timeout: 10_000 });
     fireEvent.change(noteInput, { target: { value: "Minor hairline scratch on back cover" } });
     fireEvent.click(screen.getByTitle("Mark PHY-001 as PASS"));
@@ -770,4 +840,142 @@ describe("App desktop scan-to-seal workflow", () => {
     );
     expect(await screen.findByText(/Download Attested PDF Report/i, {}, { timeout: 10_000 })).toBeInTheDocument();
   }, 45_000);
+
+  it("enforces Step 1 Company Email OTP gate before unlocking Steps 3-6, pushes SET_OPERATOR_CONTEXT to Host, and re-locks on End Shift", async () => {
+    const sentCommands: Array<{ command: string; payload: Record<string, unknown> }> = [];
+    const otpRequestInputs: unknown[] = [];
+
+    getVersionMock.mockResolvedValue("3.0.0");
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "operator_get_session") {
+          return {
+            activated: true,
+            registeredEmailMasked: "op**@orgaano.com",
+            shiftValidityHours: 12,
+            companyProfile: {
+              companyName: "",
+              facilityLocation: "",
+              branchCode: "",
+              registrationId: "",
+            },
+            activeShift: null,
+            offline: false,
+          };
+        }
+        if (cmd === "operator_request_otp") {
+          otpRequestInputs.push(args?.input);
+          return {
+            challengeId: "chl-001",
+            registeredEmailMasked: "op**@orgaano.com",
+            expiresAtUtc: new Date(Date.now() + 10 * 60_000).toISOString(),
+            delivery: "resend",
+            message: "Approval OTP emailed to op**@orgaano.com",
+            devCode: null,
+          };
+        }
+        if (cmd === "operator_verify_otp") {
+          return {
+            approved: true,
+            shift: verifiedOperatorSession().activeShift,
+          };
+        }
+        if (cmd === "operator_end_shift") {
+          return true;
+        }
+        if (cmd === "get_host_info") {
+          return {
+            connected: true,
+            protocolVersion: "1.0",
+            requestId: "init-gate",
+            hostVersion: "3.0.0",
+          };
+        }
+        if (cmd === "get_device_state") {
+          return { device: null, raw: "{}" };
+        }
+        if (cmd === "send_host_command") {
+          const hostCmd = String(args?.command ?? "");
+          const parsedPayload = JSON.parse(String(args?.payload ?? "{}")) as Record<string, unknown>;
+          sentCommands.push({ command: hostCmd, payload: parsedPayload });
+          if (hostCmd === "SET_OPERATOR_CONTEXT") {
+            return hostEnvelope("SET_OPERATOR_CONTEXT", "OK", { active: !parsedPayload.clear });
+          }
+          if (hostCmd === "GET_PREFLIGHT") {
+            return hostEnvelope("GET_PREFLIGHT", "OK", { readyToScan: true });
+          }
+          if (hostCmd === "GET_CONNECTED_DEVICES") {
+            return hostEnvelope("GET_CONNECTED_DEVICES", "OK", { adbAvailable: true, devices: [] });
+          }
+          if (hostCmd === "GET_LICENSE_STATE") {
+            return hostEnvelope("GET_LICENSE_STATE", "OK", { present: true, scansRemaining: 10 });
+          }
+        }
+        return "{}";
+      },
+    );
+
+    render(<App />);
+
+    // 1. Before OTP approval: Steps 3–6 MUST be disabled, while Steps 1, 2, 7 stay open
+    expect(await screen.findByText(/Workstation Bench Locked Pending Company Email OTP Approval/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^1\s*Operator & Company/i })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /^2\s*Setup Guide$/i })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /^7\s*Credit Ledger$/i })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /^3\s*.*Pre-Check \(OEM\)/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^4\s*.*Device Scan$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^5\s*.*Erase & Verify/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^6\s*.*Physical Check/i })).toBeDisabled();
+
+    // 2. Fill customer company details + technician details and request OTP
+    fireEvent.change(screen.getByLabelText(/Company Legal Name/i, { selector: "input" }), {
+      target: { value: "Orgaano Pvt. Ltd." },
+    });
+    fireEvent.change(screen.getByLabelText(/Facility \/ Site Location/i, { selector: "input" }), {
+      target: { value: "Bengaluru Processing Hub" },
+    });
+    fireEvent.change(screen.getByLabelText(/Technician Full Name/i, { selector: "input" }), {
+      target: { value: "Rajesh Kumar" },
+    });
+    fireEvent.change(screen.getByLabelText(/Employee \/ Operator ID/i, { selector: "input" }), {
+      target: { value: "EMP-1042" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Send 6-Digit Approval OTP to Company Email/i }));
+    expect(await screen.findByText(/2\. Enter 6-Digit Company Approval OTP/i)).toBeInTheDocument();
+    expect(otpRequestInputs.length).toBe(1);
+
+    // 3. Enter 6-digit OTP & verify -> unlocks Steps 3–6 and pushes SET_OPERATOR_CONTEXT to Host
+    fireEvent.change(screen.getByLabelText("6-digit Company Approval OTP"), { target: { value: "482910" } });
+    fireEvent.click(screen.getByRole("button", { name: /Verify OTP & Authorize 12-Hour Shift/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^3\s*Pre-Check \(OEM\)/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /^4\s*Device Scan$/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /^5\s*Erase & Verify/i })).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: /^6\s*Physical Check/i })).not.toBeDisabled();
+    });
+
+    await waitFor(() =>
+      expect(
+        sentCommands.some(
+          (c) =>
+            c.command === "SET_OPERATOR_CONTEXT" &&
+            c.payload.companyName === "Orgaano Pvt. Ltd." &&
+            c.payload.approvalRef === "OP-2026-ORGA01",
+        ),
+      ).toBe(true),
+    );
+
+    // 4. End Shift immediately re-locks Steps 3–6 and clears Host operator context
+    fireEvent.click(screen.getByRole("button", { name: /^End Shift$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^4\s*.*Device Scan$/i })).toBeDisabled();
+    });
+    await waitFor(() =>
+      expect(
+        sentCommands.some((c) => c.command === "SET_OPERATOR_CONTEXT" && c.payload.clear === true),
+      ).toBe(true),
+    );
+  }, 30_000);
 });

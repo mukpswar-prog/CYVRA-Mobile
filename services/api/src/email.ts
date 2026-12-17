@@ -282,3 +282,101 @@ export async function sendLicenceEmail(
   }
   return result;
 }
+
+/**
+ * Sends a 6-digit Technician Shift Approval OTP strictly to the customer company's
+ * registered licence email (`mobile_serials.customer_email`).
+ *
+ * Production (`API_ENV === "production"`) NEVER returns `devCode` in JSON.
+ */
+export async function sendOperatorApprovalOtpEmail(
+  env: Env,
+  params: {
+    customerEmail: string;
+    code: string;
+    challengeId: string;
+    companyName: string;
+    facilityLocation: string;
+    branchCode?: string | null;
+    technicianName: string;
+    employeeId: string;
+    role: string;
+    shiftHours: number;
+  },
+): Promise<SendOtpResult> {
+  const esc = (raw: string) =>
+    raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  const subject = `CYVRA Mobile Technician Shift Approval Code: ${params.code} (${params.technicianName})`;
+  const text = [
+    `CYVRA MOBILE — TECHNICIAN SHIFT AUTHORIZATION REQUEST`,
+    ``,
+    `Your one-time approval code is: ${params.code}`,
+    `This code expires in 10 minutes and authorizes a ${params.shiftHours}-hour bench shift.`,
+    ``,
+    `Technician Name : ${params.technicianName}`,
+    `Employee ID     : ${params.employeeId}`,
+    `Role            : ${params.role}`,
+    `Company         : ${params.companyName}`,
+    `Location        : ${params.facilityLocation}${params.branchCode ? ` (${params.branchCode})` : ""}`,
+    ``,
+    `Only share this code with the technician if they are authorized to inspect and sanitize`,
+    `devices under your company's CYVRA Mobile licence. All generated PDF reports will be`,
+    `attributed to ${params.companyName} and ${params.technicianName} (${params.employeeId}).`,
+    ``,
+    `Powered by CYVRA MOBILE v3.0.0 — CYVORIQ Solutions`,
+  ].join("\n");
+
+  const html = `<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#f8fafc;font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#0f172a">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden">
+    <tr><td style="background:#0f172a;padding:18px 24px;color:#ffffff">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.08em;color:#fdba74;text-transform:uppercase">CYVRA MOBILE · AUDIT AUTHORIZATION</div>
+      <div style="font-size:18px;font-weight:800;margin-top:4px">Technician Shift Approval Request</div>
+    </td></tr>
+    <tr><td style="padding:24px">
+      <p style="margin:0 0 12px;font-size:14px;color:#334155">A technician is requesting authorization to operate a CYVRA Mobile workstation registered to your company email. Share the 6-digit approval code below only if you authorize this ${params.shiftHours}-hour shift:</p>
+      <div style="margin:16px 0;padding:14px 18px;background:#fff7ed;border:1px solid #fdba74;border-radius:10px;text-align:center">
+        <div style="font-size:11px;font-weight:700;color:#9a3412;letter-spacing:.06em;text-transform:uppercase">APPROVAL OTP (VALID 10 MINUTES)</div>
+        <div style="font-size:30px;font-weight:800;letter-spacing:.18em;color:#0f172a;margin-top:4px">${esc(params.code)}</div>
+      </div>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="6" style="font-size:13px;border-collapse:collapse;background:#f8fafc;border-radius:8px">
+        <tr><td style="color:#64748b;width:36%">Technician</td><td style="font-weight:700;color:#0f172a">${esc(params.technicianName)} (${esc(params.employeeId)})</td></tr>
+        <tr><td style="color:#64748b">Role</td><td style="color:#0f172a">${esc(params.role)}</td></tr>
+        <tr><td style="color:#64748b">Company</td><td style="font-weight:700;color:#0f172a">${esc(params.companyName)}</td></tr>
+        <tr><td style="color:#64748b">Facility Location</td><td style="color:#0f172a">${esc(params.facilityLocation)}${params.branchCode ? ` · ${esc(params.branchCode)}` : ""}</td></tr>
+        <tr><td style="color:#64748b">Shift Validity</td><td style="color:#0f172a">${params.shiftHours} hours (or until technician ends shift)</td></tr>
+      </table>
+      <p style="margin:16px 0 0;font-size:12px;color:#64748b">Every diagnostic, sanitization, closure, and attestation report generated during this shift will stamp both your company details and this verified technician ID. Powered by CYVRA MOBILE v3.0.0 — CYVORIQ Solutions.</p>
+    </td></tr>
+  </table>
+</body>
+</html>`;
+
+  if (!hasResendKey(env)) {
+    console.log(
+      `[operator-otp][preview] no RESEND_API_KEY set — not sending. customerEmail=${params.customerEmail} challenge=${params.challengeId}`,
+    );
+    return {
+      sent: false,
+      error: explainMailFailure("RESEND_API_KEY is not set on Worker cyvra-mobile-api."),
+      devCode: previewFallback(env) ? params.code : undefined,
+    };
+  }
+
+  const emailHash = await sha256Hex(params.customerEmail);
+  const result = await postResendEmail(env, {
+    to: params.customerEmail,
+    subject,
+    text,
+    html,
+    idempotencyKey: `operator-otp/${emailHash}/${params.challengeId}`,
+  });
+  if (result.sent) return result;
+  if (previewFallback(env)) {
+    console.warn("[operator-otp][preview] send error — returning devCode in non-production JSON");
+    return { sent: false, error: result.error, devCode: params.code };
+  }
+  return result;
+}

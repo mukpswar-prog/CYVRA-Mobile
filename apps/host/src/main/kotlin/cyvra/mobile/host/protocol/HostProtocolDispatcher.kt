@@ -28,6 +28,7 @@ import cyvra.mobile.host.license.LicenseFileResult
 import cyvra.mobile.host.license.LicenseProvider
 import cyvra.mobile.host.license.SignedEntitlementProvider
 import cyvra.mobile.host.report.HostPdfReportWriter
+import cyvra.mobile.host.report.OperatorCompanyContext
 import cyvra.mobile.host.report.HostReportEngine
 import cyvra.mobile.host.report.HostReportStore
 import cyvra.mobile.host.report.WrittenPdfArtifact
@@ -279,6 +280,7 @@ class HostProtocolDispatcher(
             HostCommand.SYNC_FLEET_PLAYBOOKS -> syncFleetPlaybooksResponse(request)
             HostCommand.AI_TROUBLESHOOT_DEVICE -> aiTroubleshootDeviceResponse(request)
             HostCommand.EXECUTE_SAFE_REMEDIATION -> executeSafeRemediationResponse(request)
+            HostCommand.SET_OPERATOR_CONTEXT -> setOperatorContextResponse(request)
         }
     }
 
@@ -702,7 +704,7 @@ class HostProtocolDispatcher(
                 code = "SCAN_REQUEST_INVALID",
                 message = "RUN_SCAN requires payload.serial",
             )
-        val operatorId = request.stringPayload(KEY_OPERATOR_ID) ?: DEFAULT_OPERATOR_ID
+        val operatorId = resolvedOperatorId(request)
 
         val adbBinary = adbLocator.locate()
             ?: return errorResponse(
@@ -1034,9 +1036,10 @@ class HostProtocolDispatcher(
                     code = "ATTESTATION_NOT_RECORDED",
                     message = "No Operator Physical Attestation has been recorded for device '${scan.deviceDescriptor.serial}' yet.",
                 )
-            val opId = request.stringPayload(KEY_OPERATOR_ID)
-                ?: checklist.results.firstOrNull()?.operatorId
-                ?: scan.report.header.operatorId
+            val opId = resolvedOperatorId(
+                request,
+                checklist.results.firstOrNull()?.operatorId ?: scan.report.header.operatorId,
+            )
             val attPdf = runCatching {
                 pdfReportWriter.writeOperatorAttestationPdf(
                     serial = scan.deviceDescriptor.serial,
@@ -1215,7 +1218,7 @@ class HostProtocolDispatcher(
                     "is unavailable for this completed scan: $reason",
             )
         }
-        val operatorId = request.stringPayload(KEY_OPERATOR_ID) ?: scan.report.header.operatorId
+        val operatorId = resolvedOperatorId(request, scan.report.header.operatorId)
 
         val finalised = try {
             val generator = ReportGenerator(
@@ -1307,8 +1310,7 @@ class HostProtocolDispatcher(
         val orchestrator = cachedOrchestrator
             ?: return noScanError(request, "SANITIZE_START")
 
-        val operatorId = request.stringPayload(KEY_OPERATOR_ID)
-            ?: scan.report.header.operatorId
+        val operatorId = resolvedOperatorId(request, scan.report.header.operatorId)
         // Serial-when-present (D-3, U-2(a)): this operation is scan-bound, so the
         // serial recorded on the active scan is authoritative. A differing wire
         // serial is refused; it can never rebind the session to a device the scan
@@ -1528,9 +1530,7 @@ class HostProtocolDispatcher(
             )
 
         val targetSerial = start.targetSerial
-        val operatorId = request.stringPayload(KEY_OPERATOR_ID)
-            ?: start.preRecord?.operatorId
-            ?: DEFAULT_OPERATOR_ID
+        val operatorId = resolvedOperatorId(request, start.preRecord?.operatorId)
 
         val result = try {
             withActiveOperation(targetSerial, "SANITIZE_AUTHORIZE") {
@@ -1769,7 +1769,9 @@ class HostProtocolDispatcher(
         serialOwnershipRefusal(request, "SANITIZE_EXECUTE", start.targetSerial)
             ?.let { return it }
         val targetSerial = start.targetSerial
-        val operatorId = start.preRecord?.operatorId ?: DEFAULT_OPERATOR_ID
+        val operatorId = start.preRecord?.operatorId?.takeIf { it != DEFAULT_OPERATOR_ID }
+            ?: pdfReportWriter.operatorContext?.formattedOperatorLabel(DEFAULT_OPERATOR_ID)
+            ?: DEFAULT_OPERATOR_ID
 
         val result = try {
             orchestrator.completeSanitizationLifecycle(
@@ -2057,9 +2059,10 @@ class HostProtocolDispatcher(
             val adbBinary = adbLocator.locate()
                 ?: return errorResponse(request, "ADB_UNAVAILABLE", "Android platform-tools (adb) not found.")
             val client = adbClientFor(adbBinary)
-            val opId = request.stringPayload(KEY_OPERATOR_ID)
-                ?: state.lifecycleStart?.preRecord?.operatorId
-                ?: scan.report.header.operatorId
+            val opId = resolvedOperatorId(
+                request,
+                state.lifecycleStart?.preRecord?.operatorId ?: scan.report.header.operatorId,
+            )
             val operationId = state.lifecycleResult?.executionResult?.operationId
                 ?: state.lifecycleStart?.session?.operationId
                 ?: "PURGE-OP-${scan.sessionUuid.take(8).uppercase()}"
@@ -2476,8 +2479,7 @@ class HostProtocolDispatcher(
         serialOwnershipRefusal(request, "RECORD_CHECKLIST", scan.deviceDescriptor.serial)
             ?.let { return it }
 
-        val operatorId = request.stringPayload(KEY_OPERATOR_ID)
-            ?: scan.report.header.operatorId
+        val operatorId = resolvedOperatorId(request, scan.report.header.operatorId)
         val recordedAt = java.time.Instant.now().toString()
 
         val results = request.payload["results"] as? JsonArray
@@ -2640,6 +2642,18 @@ class HostProtocolDispatcher(
             hostVersion = HostProtocolV1.DEFAULT_HOST_VERSION,
             payload = payload,
         )
+
+    private fun resolvedOperatorId(request: HostRequest, fallback: String? = null): String {
+        val fromRequest = request.stringPayload(KEY_OPERATOR_ID)
+        if (!fromRequest.isNullOrBlank() && fromRequest != DEFAULT_OPERATOR_ID) {
+            return fromRequest
+        }
+        val fromContext = pdfReportWriter.operatorContext?.formattedOperatorLabel(DEFAULT_OPERATOR_ID)
+        if (!fromContext.isNullOrBlank() && fromContext != DEFAULT_OPERATOR_ID) {
+            return fromContext
+        }
+        return fallback?.takeIf { it.isNotBlank() } ?: DEFAULT_OPERATOR_ID
+    }
 
     private fun HostRequest.stringPayload(key: String): String? =
         (payload[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -2858,6 +2872,44 @@ class HostProtocolDispatcher(
                 )
             }
         }
+    }
+
+    private fun setOperatorContextResponse(request: HostRequest): HostResponse {
+        val clear = (request.payload["clear"] as? JsonPrimitive)?.booleanOrNull == true
+        if (clear) {
+            pdfReportWriter.operatorContext = null
+            return okResponse(
+                request,
+                buildJsonObject {
+                    put("active", false)
+                    put("message", "Operator and company context cleared.")
+                },
+            )
+        }
+        val ctx = OperatorCompanyContext(
+            companyName = request.stringPayload("companyName").orEmpty(),
+            facilityLocation = request.stringPayload("facilityLocation").orEmpty(),
+            branchCode = request.stringPayload("branchCode").orEmpty(),
+            registrationId = request.stringPayload("registrationId").orEmpty(),
+            technicianName = request.stringPayload("technicianName").orEmpty(),
+            employeeId = request.stringPayload("employeeId").orEmpty(),
+            role = request.stringPayload("role").orEmpty(),
+            approvalRef = request.stringPayload("approvalRef").orEmpty(),
+            registeredEmailMasked = request.stringPayload("registeredEmailMasked").orEmpty(),
+            approvedAtUtc = request.stringPayload("approvedAtUtc").orEmpty(),
+            expiresAtUtc = request.stringPayload("expiresAtUtc").orEmpty(),
+        )
+        pdfReportWriter.operatorContext = if (ctx.isPopulated) ctx else null
+        return okResponse(
+            request,
+            buildJsonObject {
+                put("active", ctx.isPopulated)
+                put("companyName", ctx.companyName)
+                put("facilityLocation", ctx.facilityLocation)
+                put("operatorLabel", ctx.formattedOperatorLabel(DEFAULT_OPERATOR_ID))
+                put("approvalRef", ctx.approvalRef)
+            },
+        )
     }
 
     private fun errorResponse(

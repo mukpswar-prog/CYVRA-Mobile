@@ -19,6 +19,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Calendar
@@ -40,16 +41,89 @@ data class WrittenPdfArtifact(
 )
 
 /**
- * Production Apache PDFBox 3.0.3 report writer for CYVRA Mobile 2.0.1.
+ * Verified customer company & technician shift context stamped onto EVERY CYVRA PDF report
+ * so audits prove both WHO performed the activity (company, facility location, OTP-verified
+ * technician) and WHAT platform powered it (CYVRA MOBILE v3.0.0 by CYVORIQ Solutions).
+ */
+data class OperatorCompanyContext(
+    val companyName: String = "",
+    val facilityLocation: String = "",
+    val branchCode: String = "",
+    val registrationId: String = "",
+    val technicianName: String = "",
+    val employeeId: String = "",
+    val role: String = "",
+    val approvalRef: String = "",
+    val registeredEmailMasked: String = "",
+    val approvedAtUtc: String = "",
+    val expiresAtUtc: String = "",
+) {
+    val isPopulated: Boolean
+        get() = companyName.isNotBlank() && employeeId.isNotBlank()
+
+    fun formattedOperatorLabel(fallback: String = "unspecified-operator"): String = when {
+        technicianName.isNotBlank() && employeeId.isNotBlank() -> "$technicianName ($employeeId)"
+        employeeId.isNotBlank() -> employeeId
+        technicianName.isNotBlank() -> technicianName
+        else -> fallback.ifBlank { "unspecified-operator" }
+    }
+}
+
+/**
+ * Production Apache PDFBox 3.0.3 report writer for CYVRA Mobile 3.0.0.
  *
  * Produces structured, multi-page, auditable PDF reports with zero hardware serial leakage:
  * - Report 1: Hardware & System Diagnostic Report (HW_SCAN)
  * - Report 2: Installed Application Inventory Report (APP_SCAN)
  * - Report 3: Sanitization Attempt & Verification Report / Certificate (SANITIZATION_AUDIT)
+ * - Report 4: Operator Physical Attestation Report (OPERATOR_ATTESTATION)
+ * - Report 5: Device Closure & Post-Reset Verification Report (DEVICE_CLOSURE_REPORT)
  */
 class HostPdfReportWriter(
     private val downloadsDirectoryProvider: () -> File = { defaultDownloadsDirectory() },
 ) {
+    @Volatile
+    var operatorContext: OperatorCompanyContext? = null
+
+    private fun formatLocalTimestamp(now: Instant): String = runCatching {
+        val zoned = now.atZone(ZoneId.systemDefault())
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z (XXX)").format(zoned)
+    }.getOrDefault(now.toString())
+
+    private fun addOrganizationAttributionBlock(
+        builder: PdfDocumentBuilder,
+        now: Instant,
+        fallbackOperatorId: String,
+    ) {
+        val ctx = operatorContext
+        builder.addSectionHeader("PERFORMING ORGANIZATION & AUTHORIZED OPERATOR PROVENANCE")
+        if (ctx != null && ctx.isPopulated) {
+            val locationSummary = buildString {
+                append(ctx.facilityLocation.ifBlank { "Not specified" })
+                if (ctx.branchCode.isNotBlank()) append("  |  Branch: ${ctx.branchCode}")
+                if (ctx.registrationId.isNotBlank()) append("  |  Reg/Cert ID: ${ctx.registrationId}")
+            }
+            val techSummary = buildString {
+                append(ctx.formattedOperatorLabel(fallbackOperatorId))
+                if (ctx.role.isNotBlank()) append(" — ${ctx.role}")
+            }
+            val approvalSummary = buildString {
+                append(ctx.approvalRef.ifBlank { "VERIFIED" })
+                if (ctx.registeredEmailMasked.isNotBlank()) {
+                    append(" (OTP Verified via registered company email ${ctx.registeredEmailMasked})")
+                }
+            }
+            builder.addKeyValue("Activity Performed By", ctx.companyName)
+            builder.addKeyValue("Facility / Location", locationSummary)
+            builder.addKeyValue("Authorized Technician", techSummary)
+            builder.addKeyValue("Shift Approval Ref", approvalSummary)
+        } else {
+            builder.addKeyValue("Authorized Technician", fallbackOperatorId.ifBlank { "unspecified-operator" })
+        }
+        builder.addKeyValue("Platform & Engine", "Executed Using CYVRA MOBILE v3.0.0 — CYVORIQ Solutions")
+        builder.addKeyValue("Report Date & Time (Local)", formatLocalTimestamp(now))
+        builder.addKeyValue("Report Date & Time (UTC)", now.toString())
+    }
     companion object {
         const val TYPE_HW_SCAN = "HW_SCAN"
         const val TYPE_APP_SCAN = "APP_SCAN"
@@ -496,12 +570,14 @@ class HostPdfReportWriter(
             "CYVRA Mobile Workstation — Pre-Sanitization Diagnostic Assessment (H/W SCN)",
         )
 
+        addOrganizationAttributionBlock(builder, now, scan.report.header.operatorId)
+
         builder.addSectionHeader("1. DOCUMENT METADATA & DEVICE IDENTITY")
         builder.addKeyValue("Report Document ID", docId)
         builder.addKeyValue("Session UUID", scan.sessionUuid)
         builder.addKeyValue("Target Device Ref", opaqueRef)
         builder.addKeyValue("Device Lifecycle ID", deviceLifecycleId)
-        builder.addKeyValue("Operator ID", scan.report.header.operatorId)
+        builder.addKeyValue("Operator ID", operatorContext?.formattedOperatorLabel(scan.report.header.operatorId) ?: scan.report.header.operatorId)
         builder.addKeyValue("Generated At (UTC)", now.toString())
         builder.addKeyValue("Report Coverage", scan.report.coverage.name)
 
@@ -611,12 +687,14 @@ class HostPdfReportWriter(
             "CYVRA Mobile Workstation — Automated Package Enumeration (APP SCN)",
         )
 
+        addOrganizationAttributionBlock(builder, now, scan.report.header.operatorId)
+
         builder.addSectionHeader("1. DOCUMENT METADATA & ENUMERATION SCOPE")
         builder.addKeyValue("Report Document ID", docId)
         builder.addKeyValue("Session UUID", scan.sessionUuid)
         builder.addKeyValue("Target Device Ref", opaqueRef)
         builder.addKeyValue("Device Lifecycle ID", deviceLifecycleId)
-        builder.addKeyValue("Operator ID", scan.report.header.operatorId)
+        builder.addKeyValue("Operator ID", operatorContext?.formattedOperatorLabel(scan.report.header.operatorId) ?: scan.report.header.operatorId)
         builder.addKeyValue("Generated At (UTC)", now.toString())
         builder.addKeyValue("Enumeration Scope", "Primary User 0 — ADB (Work profiles / secondary users not enumerated)")
 
@@ -716,13 +794,15 @@ class HostPdfReportWriter(
             "CYVRA Mobile Workstation — Destructive Sanitization Lifecycle (SAN SCN)",
         )
 
+        addOrganizationAttributionBlock(builder, now, operatorId)
+
         builder.addSectionHeader("1. DOCUMENT METADATA & REPUTATION BOUNDARY")
         builder.addKeyValue("Document Identifier", docId)
         builder.addKeyValue("Session UUID", sessionUuid)
         builder.addKeyValue("Target Device Ref", opaqueRef)
         builder.addKeyValue("Device Lifecycle ID", deviceLifecycleId)
         builder.addKeyValue("Pre-Scan Report Ref", verificationReportId)
-        builder.addKeyValue("Operator ID", operatorId)
+        builder.addKeyValue("Operator ID", operatorContext?.formattedOperatorLabel(operatorId) ?: operatorId)
         builder.addKeyValue("Generated At (UTC)", now.toString())
 
         builder.addSectionHeader("2. PREREQUISITE & PREFLIGHT GATES")
@@ -807,6 +887,8 @@ class HostPdfReportWriter(
             "CYVRA Mobile Workstation — Standalone Technician Physical Inspection Certificate",
         )
 
+        addOrganizationAttributionBlock(builder, now, operatorId)
+
         builder.addSectionHeader("1. ATTESTATION METADATA & DEVICE IDENTITY")
         builder.addKeyValue("Attestation Document ID", docId)
         builder.addKeyValue("Checklist Record ID", checklist.checklistId)
@@ -869,15 +951,18 @@ class HostPdfReportWriter(
             failedCount > 0 -> "ATTESTED - DEFECTS NOTED"
             else -> "OPERATOR ATTESTED"
         }
+        val stampOrg = operatorContext?.companyName?.takeIf { it.isNotBlank() }
+        val stampBy = operatorContext?.formattedOperatorLabel(operatorId) ?: operatorId.ifBlank { "UNSPECIFIED" }
         builder.addOfficialStamp(
             bannerTitle = "OFFICIAL CYVRA ATTESTATION SEAL",
             stampHeadline = stampHeadline,
-            lines = listOf(
-                "SCORE : $passedCount PASS / $failedCount FAIL (${expected.size} CHECKS)",
-                "BY    : ${operatorId.ifBlank { "UNSPECIFIED" }}",
-                "UTC   : ${(checklist.completedAt ?: now.toString()).take(19)}Z",
-                "REF   : $docId",
-            ),
+            lines = buildList {
+                if (stampOrg != null) add("ORG   : ${stampOrg.take(36)}")
+                add("BY    : ${stampBy.take(36)}")
+                add("SCORE : $passedCount PASS / $failedCount FAIL (${expected.size} CHECKS)")
+                add("UTC   : ${(checklist.completedAt ?: now.toString()).take(19)}Z")
+                add("REF   : $docId")
+            },
             tone = stampTone,
         )
 
@@ -928,6 +1013,8 @@ class HostPdfReportWriter(
             "Device Closure & Post-Reset Verification Report",
             "CYVRA Mobile Workstation — End-to-End Device Lifecycle Closure Record",
         )
+
+        addOrganizationAttributionBlock(builder, now, operatorId)
 
         builder.addSectionHeader("1. DEVICE CLOSURE METADATA")
         builder.addKeyValue("Closure Document ID", docId)
@@ -1017,15 +1104,18 @@ class HostPdfReportWriter(
             liveSnapshot.verificationMethod == "OPERATOR_OOBE_CONFIRMED" -> "OOBE CONFIRMED - CLOSED"
             else -> "PARTIAL - DEVICE CLOSED"
         }
+        val closureOrg = operatorContext?.companyName?.takeIf { it.isNotBlank() }
+        val closureBy = operatorContext?.formattedOperatorLabel(operatorId) ?: operatorId.ifBlank { "UNSPECIFIED" }
         builder.addOfficialStamp(
             bannerTitle = "OFFICIAL CYVRA DEVICE CLOSURE SEAL",
             stampHeadline = stampHeadline,
-            lines = listOf(
-                "METHOD: ${liveSnapshot.verificationMethod}",
-                "STATUS: ${verification.status.name}",
-                "BY    : ${operatorId.ifBlank { "UNSPECIFIED" }}",
-                "UTC   : ${now.toString().take(19)}Z",
-            ),
+            lines = buildList {
+                if (closureOrg != null) add("ORG   : ${closureOrg.take(36)}")
+                add("BY    : ${closureBy.take(36)}")
+                add("METHOD: ${liveSnapshot.verificationMethod}")
+                add("STATUS: ${verification.status.name}")
+                add("UTC   : ${now.toString().take(19)}Z")
+            },
             tone = stampTone,
         )
 

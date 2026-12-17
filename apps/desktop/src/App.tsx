@@ -24,6 +24,13 @@ import {
   type OemIntelligenceStatus,
 } from "./guide/SetupGuideScreen";
 import { OemVerificationScreen } from "./oem/OemVerificationScreen";
+import {
+  OperatorAuthScreen,
+  type OperatorOtpChallenge,
+  type OperatorOtpRequestPayload,
+  type OperatorSessionState,
+  type OperatorShift,
+} from "./operator/OperatorAuthScreen";
 import { HelpTip } from "./ui/HelpTip";
 import cyvoriqLogo from "./assets/cyvoriq-solutions.png";
 import { LedgerScreen } from "./ledger/LedgerScreen";
@@ -929,7 +936,28 @@ function SerialProvenance({
  * nothing else. Neither view is gated on the other - an operator may open the
  * ledger or attestation mid-scan and come back to find the scan exactly where it was.
  */
-type ScreenKey = "guide" | "precheck" | "workflow" | "sanitize" | "attestation" | "ledger";
+type ScreenKey =
+  | "operator"
+  | "guide"
+  | "precheck"
+  | "workflow"
+  | "sanitize"
+  | "attestation"
+  | "ledger";
+
+/** Steps 3–6 remain strictly locked until Company Email OTP shift approval on Step 1 succeeds. */
+const LOCKED_UNTIL_OPERATOR_AUTH: ReadonlySet<ScreenKey> = new Set([
+  "precheck",
+  "workflow",
+  "sanitize",
+  "attestation",
+]);
+
+function isShiftValidAt(shift: OperatorShift | null | undefined, nowMs: number): shift is OperatorShift {
+  if (!shift || !shift.expiresAtUtc) return false;
+  const expMs = Date.parse(shift.expiresAtUtc);
+  return !Number.isNaN(expMs) && expMs > nowMs;
+}
 
 /**
  * The old `deviceView()` sentence-builder lived here and turned the Host's
@@ -968,16 +996,26 @@ function App() {
   const [serialFromHost, setSerialFromHost] = useState(false);
   const [operatorId, setOperatorId] = useState("");
 
-  /** Active bench technician attribution, persisted locally across sessions. */
-  const [activeOperatorId, setActiveOperatorId] = useState<string>(() => {
-    try {
-      return localStorage.getItem("cyvra_active_operator_id") || "";
-    } catch {
-      return "";
-    }
-  });
+  /** OTP-verified operator shift & customer company profile state (Step 1 gate, 12-hour validity). */
+  const [operatorSession, setOperatorSession] = useState<OperatorSessionState | null>(null);
+  const [operatorSessionLoading, setOperatorSessionLoading] = useState<boolean>(true);
+  const [operatorAuthBusy, setOperatorAuthBusy] = useState<boolean>(false);
+  const [operatorAuthError, setOperatorAuthError] = useState<string | null>(null);
+  const [operatorAuthNotice, setOperatorAuthNotice] = useState<string | null>(null);
+  const [operatorOtpChallenge, setOperatorOtpChallenge] = useState<OperatorOtpChallenge | null>(null);
+  const [shiftClockMs, setShiftClockMs] = useState<number>(() => Date.now());
+  const lastSyncedShiftKeyRef = useRef<string | null>(null);
+
+  const activeOperatorShift: OperatorShift | null = useMemo(() => {
+    const candidate = operatorSession?.activeShift ?? null;
+    return isShiftValidAt(candidate, shiftClockMs) ? candidate : null;
+  }, [operatorSession, shiftClockMs]);
+
+  const operatorAuthorized = activeOperatorShift !== null;
+
+  /** Verified technician attribution derived from the active OTP-approved 12-hour shift. */
+  const [activeOperatorId, setActiveOperatorId] = useState<string>("");
   const [showOperatorModal, setShowOperatorModal] = useState<boolean>(false);
-  const [operatorInput, setOperatorInput] = useState<string>("");
   const [activationInfo, setActivationInfo] = useState<ActivationStatusInfo | null>(null);
 
   /** Selected slot index on the dedicated 50-slot Operator Attestation screen. */
@@ -1000,12 +1038,22 @@ function App() {
     Record<string, boolean>
   >({});
 
-  // Synchronize operatorId with activeOperatorId if operatorId is not set
+  // Keep verified technician label synchronized with the active OTP-approved shift
   useEffect(() => {
-    if (activeOperatorId.trim() && !operatorId.trim()) {
-      setOperatorId(activeOperatorId.trim());
+    if (activeOperatorShift) {
+      const verifiedLabel = `${activeOperatorShift.technicianName} (${activeOperatorShift.employeeId})`;
+      setActiveOperatorId(verifiedLabel);
+      setOperatorId((prev) => (prev.trim() ? prev : verifiedLabel));
+    } else {
+      setActiveOperatorId("");
     }
-  }, [activeOperatorId, operatorId]);
+  }, [activeOperatorShift]);
+
+  // Enforce 12-hour shift expiry in real time even if workstation stays open overnight
+  useEffect(() => {
+    const interval = window.setInterval(() => setShiftClockMs(Date.now()), 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   const [scan, setScan] = useState<HostEnvelope | null>(null);
   const [inventory, setInventory] = useState<HostEnvelope | null>(null);
@@ -1253,8 +1301,8 @@ function App() {
   const [activeStep, setActiveStep] = useState<StepKey>("scan");
 
   /** Which top-level view is on screen. Navigation only, like `activeStep`. */
-  /** Active top-level screen: defaults to Step 2 (Pre-Check OEM) before Device Scan. */
-  const [screen, setScreen] = useState<ScreenKey>("precheck");
+  /** Active top-level screen: defaults to Step 1 (Operator & Company Authorization Gate). */
+  const [screen, setScreen] = useState<ScreenKey>("operator");
   const [precheckSlotCode, setPrecheckSlotCode] = useState<string>("CYVRA.01");
   const [verifyAllOemBusy, setVerifyAllOemBusy] = useState<boolean>(false);
 
@@ -1339,11 +1387,174 @@ function App() {
     [],
   );
 
+  const pushOperatorContextToHost = useCallback(async (shift: OperatorShift | null) => {
+    try {
+      const payload = shift
+        ? {
+            companyName: shift.companyName,
+            facilityLocation: shift.facilityLocation,
+            branchCode: shift.branchCode,
+            registrationId: shift.registrationId,
+            technicianName: shift.technicianName,
+            employeeId: shift.employeeId,
+            role: shift.role,
+            approvalRef: shift.approvalRef,
+            registeredEmailMasked: shift.registeredEmailMasked,
+            approvedAtUtc: shift.approvedAtUtc,
+            expiresAtUtc: shift.expiresAtUtc,
+          }
+        : { clear: true };
+      await invoke<string>("send_host_command", {
+        command: "SET_OPERATOR_CONTEXT",
+        payload: JSON.stringify(payload),
+      });
+    } catch {
+      // Host may not be ready yet; effect will re-sync once host.connected becomes true.
+    }
+  }, []);
+
+  const refreshOperatorSession = useCallback(async () => {
+    setOperatorSessionLoading(true);
+    try {
+      const res = await invoke<OperatorSessionState>("operator_get_session");
+      if (res && typeof res === "object" && "activated" in res) {
+        setOperatorSession(res);
+        setShiftClockMs(Date.now());
+      }
+    } catch {
+      // Offline or unmocked in isolated tests
+    } finally {
+      setOperatorSessionLoading(false);
+    }
+  }, []);
+
+  const handleRequestOperatorOtp = useCallback(async (input: OperatorOtpRequestPayload) => {
+    setOperatorAuthBusy(true);
+    setOperatorAuthError(null);
+    setOperatorAuthNotice(null);
+    try {
+      const challenge = await invoke<OperatorOtpChallenge>("operator_request_otp", { input });
+      setOperatorOtpChallenge(challenge);
+      setOperatorAuthNotice(
+        `Approval OTP sent to ${challenge.registeredEmailMasked}. Enter the 6-digit code below to unlock this workstation for 12 hours.`,
+      );
+    } catch (err) {
+      setOperatorAuthError(String(err));
+    } finally {
+      setOperatorAuthBusy(false);
+    }
+  }, []);
+
+  const handleVerifyOperatorOtp = useCallback(
+    async (challengeId: string, code: string) => {
+      setOperatorAuthBusy(true);
+      setOperatorAuthError(null);
+      setOperatorAuthNotice(null);
+      try {
+        const res = await invoke<{ approved: boolean; shift: OperatorShift }>(
+          "operator_verify_otp",
+          { challengeId, code },
+        );
+        if (res?.approved && res.shift) {
+          const nextShift = res.shift;
+          setOperatorSession((prev) => ({
+            activated: true,
+            registeredEmailMasked:
+              nextShift.registeredEmailMasked || prev?.registeredEmailMasked || "",
+            shiftValidityHours: prev?.shiftValidityHours ?? 12,
+            companyProfile: {
+              companyName: nextShift.companyName,
+              facilityLocation: nextShift.facilityLocation,
+              branchCode: nextShift.branchCode,
+              registrationId: nextShift.registrationId,
+            },
+            activeShift: nextShift,
+            offline: false,
+          }));
+          setShiftClockMs(Date.now());
+          setOperatorOtpChallenge(null);
+          const verifiedLabel = `${nextShift.technicianName} (${nextShift.employeeId})`;
+          setActiveOperatorId(verifiedLabel);
+          setOperatorId(verifiedLabel);
+          lastSyncedShiftKeyRef.current = nextShift.approvalRef;
+          await pushOperatorContextToHost(nextShift);
+          setOperatorAuthNotice(
+            `Shift authorized (${nextShift.approvalRef}) for ${nextShift.technicianName} · ${nextShift.companyName}. Valid for 12 hours — Steps 3–6 are now unlocked.`,
+          );
+        }
+      } catch (err) {
+        setOperatorAuthError(String(err));
+      } finally {
+        setOperatorAuthBusy(false);
+      }
+    },
+    [pushOperatorContextToHost],
+  );
+
+  const handleEndOperatorShift = useCallback(async () => {
+    setOperatorAuthBusy(true);
+    setOperatorAuthError(null);
+    setOperatorAuthNotice(null);
+    try {
+      await invoke("operator_end_shift");
+      setOperatorSession((prev) => (prev ? { ...prev, activeShift: null } : null));
+      setOperatorOtpChallenge(null);
+      setActiveOperatorId("");
+      setOperatorId("");
+      lastSyncedShiftKeyRef.current = "CLEARED";
+      await pushOperatorContextToHost(null);
+      setScreen("operator");
+      setOperatorAuthNotice(
+        "Shift ended. Steps 3–6 are locked until the next technician completes Company Email OTP authorization.",
+      );
+    } catch (err) {
+      setOperatorAuthError(String(err));
+    } finally {
+      setOperatorAuthBusy(false);
+    }
+  }, [pushOperatorContextToHost]);
+
+  // Load persisted/cloud operator shift & saved company profile on mount
+  useEffect(() => {
+    void refreshOperatorSession();
+  }, [refreshOperatorSession]);
+
+  // Push verified company & operator context into Kotlin Host whenever Host is online or shift changes
+  useEffect(() => {
+    if (!host?.connected) return;
+    const syncKey = activeOperatorShift ? activeOperatorShift.approvalRef : "NONE";
+    if (lastSyncedShiftKeyRef.current === syncKey) return;
+    if (!activeOperatorShift && lastSyncedShiftKeyRef.current === null) {
+      lastSyncedShiftKeyRef.current = "NONE";
+      return;
+    }
+    lastSyncedShiftKeyRef.current = syncKey;
+    void pushOperatorContextToHost(activeOperatorShift);
+  }, [host?.connected, activeOperatorShift, pushOperatorContextToHost]);
+
+  // If a 12-hour shift expires mid-session while on Steps 3–6, return smoothly to Step 1
+  useEffect(() => {
+    if (!operatorSessionLoading && !operatorAuthorized && LOCKED_UNTIL_OPERATOR_AUTH.has(screen)) {
+      setScreen("operator");
+      setOperatorAuthNotice(
+        "Steps 3–6 require an active 12-hour Company Email OTP shift authorization on Step 1.",
+      );
+    }
+  }, [operatorSessionLoading, operatorAuthorized, screen]);
+
   /**
-   * Switches view, reading the ledger or physical checklist on the way in.
+   * Switches view, enforcing the Step 1 OTP hard gate for Steps 3–6 and reading the ledger or
+   * physical checklist on the way in.
    */
   const openScreen = useCallback(
     (next: ScreenKey) => {
+      if (!operatorAuthorized && LOCKED_UNTIL_OPERATOR_AUTH.has(next)) {
+        setOperatorAuthNotice(
+          "Authorize your shift via Company Email OTP on Step 1 (Operator & Company) before opening bench operations.",
+        );
+        setScreen("operator");
+        return;
+      }
       setScreen(next);
       if (next === "ledger") void refreshLedger();
       if (next === "attestation" && checklist === null) {
@@ -1354,7 +1565,7 @@ function App() {
         })();
       }
     },
-    [refreshLedger, checklist, send],
+    [operatorAuthorized, refreshLedger, checklist, send],
   );
 
   /** Adopts a serial the Host reported, so Step 2 never has to invent one. */
@@ -1529,7 +1740,6 @@ function App() {
   );
 
   const handleOpenOperatorModal = useCallback(async () => {
-    setOperatorInput(activeOperatorId);
     setShowOperatorModal(true);
     try {
       const info = await invoke<ActivationStatusInfo>("activation_status");
@@ -1537,22 +1747,6 @@ function App() {
     } catch {
       setActivationInfo(null);
     }
-  }, [activeOperatorId]);
-
-  const handleSaveOperator = useCallback((newId: string) => {
-    const trimmed = newId.trim();
-    setActiveOperatorId(trimmed);
-    setOperatorId(trimmed);
-    try {
-      if (trimmed) {
-        localStorage.setItem("cyvra_active_operator_id", trimmed);
-      } else {
-        localStorage.removeItem("cyvra_active_operator_id");
-      }
-    } catch {
-      // local storage fallback
-    }
-    setShowOperatorModal(false);
   }, []);
 
   const handleDeactivateWorkstation = useCallback(async () => {
@@ -4296,16 +4490,26 @@ function App() {
           <button
             type="button"
             className={`status-pill is-interactive ${
-              activeOperatorId.trim() ? "is-online" : "is-warning"
+              activeOperatorShift ? "is-online" : "is-warning"
             }`}
-            aria-label="Manage active bench operator and workstation identity"
-            title="Active bench operator/technician attribution. Click to set or change."
-            onClick={() => void handleOpenOperatorModal()}
+            aria-label="Open Step 1 Operator and Company Authorization"
+            title={
+              activeOperatorShift
+                ? `OTP-Verified Shift (${activeOperatorShift.approvalRef}): ${activeOperatorShift.technicianName} (${activeOperatorShift.employeeId}) · ${activeOperatorShift.companyName}. Click to view shift or End Shift.`
+                : "Company Email OTP authorization required before Steps 3–6 unlock. Click to open Step 1."
+            }
+            data-tip={
+              activeOperatorShift
+                ? `Verified 12h shift (${activeOperatorShift.approvalRef}). Click to manage or End Shift on Step 1.`
+                : "Click to authorize your 12-hour technician shift via Company Email OTP (Step 1)."
+            }
+            data-tip-pos="bottom"
+            onClick={() => setScreen("operator")}
           >
             <span className="status-dot" aria-hidden="true" />
-            {activeOperatorId.trim()
-              ? `OPERATOR: ${activeOperatorId.trim()}`
-              : "OPERATOR: NOT SET"}
+            {activeOperatorShift
+              ? `✓ ${activeOperatorShift.technicianName} (${activeOperatorShift.employeeId}) · ${activeOperatorShift.companyName}`
+              : "🔒 OPERATOR: APPROVAL REQUIRED"}
           </button>
 
           <span
@@ -4513,46 +4717,49 @@ function App() {
                 </div>
               </div>
 
-              {/* Bench Operator / Technician Identification Section */}
+              {/* OTP-Verified Shift Attribution Summary (Read-Only — Managed on Step 1) */}
               <div className="operator-modal-section">
-                <h3 className="section-title">Active Bench Operator (Technician Attribution)</h3>
+                <h3 className="section-title">Active OTP-Verified Operator Shift</h3>
                 <p className="section-desc">
-                  Identifies the technician operating this workstation bench. This identity is cryptographically stamped on all hardware scans, the 50-slot operator attestations, sanitization logs, and sealed certificates.
+                  Technician shifts are authorized via a 6-digit OTP sent strictly to your company&apos;s registered
+                  licence email on Step 1 (Operator &amp; Company) and remain valid for 12 hours.
                 </p>
-
-                <div className="operator-input-row">
-                  <label htmlFor="operator-bench-id" className="operator-input-label">
-                    Technician / Operator ID:
-                  </label>
-                  <input
-                    id="operator-bench-id"
-                    type="text"
-                    className="operator-id-input"
-                    placeholder="e.g. TECH-44, OP-01, CYVRA-BENCH-A"
-                    value={operatorInput}
-                    onChange={(e) => setOperatorInput(e.target.value)}
-                    maxLength={64}
-                  />
+                <div className="operator-licence-card">
+                  <div className="operator-licence-row">
+                    <span className="licence-label">Executing Company:</span>
+                    <strong className="licence-value">
+                      {activeOperatorShift
+                        ? `${activeOperatorShift.companyName} (${activeOperatorShift.facilityLocation})`
+                        : "Not Authorized Yet"}
+                    </strong>
+                  </div>
+                  <div className="operator-licence-row">
+                    <span className="licence-label">Authorized Technician:</span>
+                    <strong className="licence-value">
+                      {activeOperatorShift
+                        ? `${activeOperatorShift.technicianName} (${activeOperatorShift.employeeId})`
+                        : "Approval Required"}
+                    </strong>
+                  </div>
+                  {activeOperatorShift && (
+                    <div className="operator-licence-row">
+                      <span className="licence-label">Approval Reference:</span>
+                      <strong className="licence-value">{activeOperatorShift.approvalRef}</strong>
+                    </div>
+                  )}
                 </div>
 
                 <div className="operator-actions">
                   <button
                     type="button"
                     className="btn btn-primary btn-compact"
-                    disabled={operatorInput.trim() === activeOperatorId.trim()}
-                    onClick={() => handleSaveOperator(operatorInput)}
+                    onClick={() => {
+                      setShowOperatorModal(false);
+                      setScreen("operator");
+                    }}
                   >
-                    Save Active Operator
+                    Manage Shift on Step 1 (Operator &amp; Company)
                   </button>
-                  {activeOperatorId.trim() !== "" && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-compact"
-                      onClick={() => handleSaveOperator("")}
-                    >
-                      Clear Operator ID
-                    </button>
-                  )}
                 </div>
               </div>
             </div>
@@ -4560,35 +4767,69 @@ function App() {
         </div>
       )}
 
-      {/* The workstation's 6 sequential top-level views (v3.0.0):
-          1. Setup Guide -> 2. Pre-Check (OEM) -> 3. Device Scan -> 4. Erase & Verify
-          -> 5. Physical Check (Optional) -> 6. Credit Ledger */}
+      {/* The workstation's 7 sequential top-level views (v3.0.0):
+          1. Operator & Company (Mandatory OTP Gate) -> 2. Setup Guide -> 3. Pre-Check (OEM)
+          -> 4. Device Scan -> 5. Erase & Verify -> 6. Physical Check (Optional) -> 7. Credit Ledger */}
       <nav className="screen-nav" aria-label="Workstation views">
         <div className="screen-nav-inner">
           <button
             type="button"
+            className={`screen-nav-btn${screen === "operator" ? " is-active" : ""}`}
+            aria-current={screen === "operator" ? "page" : undefined}
+            title="Step 1 (Mandatory): Verify your customer company details and authorize the active bench technician for 12 hours via an OTP emailed strictly to your company's registered licence email."
+            data-tip="Step 1: Company details & 12-hour technician shift OTP approval (unlocks Steps 3–6)."
+            data-tip-pos="bottom"
+            onClick={() => {
+              setScreen("operator");
+              void refreshOperatorSession();
+            }}
+          >
+            <span className="nav-step-num">1</span>
+            Operator &amp; Company
+            {operatorAuthorized ? (
+              <span className="nav-verified-check" aria-label="Shift authorized">✓</span>
+            ) : (
+              <span className="nav-required-dot" aria-label="Approval required">Required</span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`screen-nav-btn${screen === "guide" ? " is-active" : ""}`}
             aria-current={screen === "guide" ? "page" : undefined}
-            title="Step 1: Complete offline prerequisites manual (What/Where/How/Why), brand-by-brand OS playbooks (Android 8–16), and CYVRA Self-Learning AI Assistant."
-            data-tip="Step 1: Setup instructions for every Android brand (OPPO, Samsung, Xiaomi, Vivo) + AI Troubleshooter."
+            title="Step 2: Complete offline prerequisites manual (What/Where/How/Why), brand-by-brand OS playbooks (Android 8–16), and CYVRA Self-Learning AI Assistant."
+            data-tip="Step 2: Setup instructions for every Android brand (OPPO, Samsung, Xiaomi, Vivo) + AI Troubleshooter."
             data-tip-pos="bottom"
             onClick={() => {
               setScreen("guide");
               void refreshIntelligenceStatus(activeSerialRef.current.trim() || connectedDevices[0]?.serial);
             }}
           >
-            <span className="nav-step-num">1</span>
+            <span className="nav-step-num">2</span>
             Setup Guide
           </button>
 
           <button
             type="button"
-            className={`screen-nav-btn${screen === "precheck" ? " is-active" : ""}`}
+            className={`screen-nav-btn${screen === "precheck" ? " is-active" : ""}${!operatorAuthorized ? " is-locked" : ""}`}
             aria-current={screen === "precheck" ? "page" : undefined}
-            title="Step 2: Verify up to 50 different Android phones & OS versions BEFORE scanning (FRP accounts, OEM toggles, cloned apps, and Device Owner readiness)."
-            data-tip="Step 2: 50-device OEM pre-flight gate — verify FRP accounts & OEM toggles before scanning."
+            disabled={!operatorAuthorized}
+            title={
+              operatorAuthorized
+                ? "Step 3: Verify up to 50 different Android phones & OS versions BEFORE scanning (FRP accounts, OEM toggles, cloned apps, and Device Owner readiness)."
+                : "Locked: Authorize your active technician via Company Email OTP on Step 1 (Operator & Company) first."
+            }
+            data-tip={
+              operatorAuthorized
+                ? "Step 3: 50-device OEM pre-flight gate — verify FRP accounts & OEM toggles before scanning."
+                : "Locked until Step 1 (Operator & Company) Company Email OTP approval is completed."
+            }
             data-tip-pos="bottom"
             onClick={() => {
+              if (!operatorAuthorized) {
+                openScreen("precheck");
+                return;
+              }
               const target = activeSerialRef.current.trim() || connectedDevices[0]?.serial || "";
               if (target && slotOfSerial[target]) {
                 setPrecheckSlotCode(slotLabelFor(slotOfSerial[target]));
@@ -4599,9 +4840,10 @@ function App() {
               setScreen("precheck");
             }}
           >
-            <span className="nav-step-num">2</span>
+            <span className="nav-step-num">3</span>
+            {!operatorAuthorized && <span className="nav-lock-icon" aria-hidden="true">🔒</span>}
             Pre-Check (OEM)
-            {preCheckBadgeCount > 0 && (
+            {operatorAuthorized && preCheckBadgeCount > 0 && (
               <span className="nav-badge-count" aria-label={`${preCheckBadgeCount} device(s) need pre-check`}>
                 {preCheckBadgeCount}
               </span>
@@ -4610,25 +4852,48 @@ function App() {
 
           <button
             type="button"
-            className={`screen-nav-btn${screen === "workflow" ? " is-active" : ""}`}
+            className={`screen-nav-btn${screen === "workflow" ? " is-active" : ""}${!operatorAuthorized ? " is-locked" : ""}`}
             aria-current={screen === "workflow" ? "page" : undefined}
-            title="Step 3: 50-slot parallel Hardware Diagnostics & Application Inventory workbench with one-click batch actions and PDF reports."
-            data-tip="Step 3: Run parallel Hardware & App Scans across up to 50 phones and download signed PDFs."
+            disabled={!operatorAuthorized}
+            title={
+              operatorAuthorized
+                ? "Step 4: 50-slot parallel Hardware Diagnostics & Application Inventory workbench with one-click batch actions and PDF reports."
+                : "Locked: Authorize your active technician via Company Email OTP on Step 1 (Operator & Company) first."
+            }
+            data-tip={
+              operatorAuthorized
+                ? "Step 4: Run parallel Hardware & App Scans across up to 50 phones and download signed PDFs."
+                : "Locked until Step 1 (Operator & Company) Company Email OTP approval is completed."
+            }
             data-tip-pos="bottom"
             onClick={() => openScreen("workflow")}
           >
-            <span className="nav-step-num">3</span>
+            <span className="nav-step-num">4</span>
+            {!operatorAuthorized && <span className="nav-lock-icon" aria-hidden="true">🔒</span>}
             Device Scan
           </button>
 
           <button
             type="button"
-            className={`screen-nav-btn${screen === "sanitize" ? " is-active" : ""}`}
+            className={`screen-nav-btn${screen === "sanitize" ? " is-active" : ""}${!operatorAuthorized ? " is-locked" : ""}`}
             aria-current={screen === "sanitize" ? "page" : undefined}
-            title="Step 4: Execute 100% zero-touch silent cryptographic erasure, monitor automatic post-reboot verification, and download Device Closure PDFs."
-            data-tip="Step 4: Zero-touch silent wipe, automatic reboot verification, and sealed Device Closure PDF."
+            disabled={!operatorAuthorized}
+            title={
+              operatorAuthorized
+                ? "Step 5: Execute 100% zero-touch silent cryptographic erasure, monitor automatic post-reboot verification, and download Device Closure PDFs."
+                : "Locked: Authorize your active technician via Company Email OTP on Step 1 (Operator & Company) first."
+            }
+            data-tip={
+              operatorAuthorized
+                ? "Step 5: Zero-touch silent wipe, automatic reboot verification, and sealed Device Closure PDF."
+                : "Locked until Step 1 (Operator & Company) Company Email OTP approval is completed."
+            }
             data-tip-pos="bottom"
             onClick={() => {
+              if (!operatorAuthorized) {
+                openScreen("sanitize");
+                return;
+              }
               const target = activeSerialRef.current.trim() || connectedDevices[0]?.serial || "";
               if (target && slotOfSerial[target]) {
                 setSanitizeSlotIndex(slotOfSerial[target] - 1);
@@ -4639,9 +4904,10 @@ function App() {
               setScreen("sanitize");
             }}
           >
-            <span className="nav-step-num">4</span>
+            <span className="nav-step-num">5</span>
+            {!operatorAuthorized && <span className="nav-lock-icon" aria-hidden="true">🔒</span>}
             Erase &amp; Verify
-            {sanitizeBadgeCount > 0 && (
+            {operatorAuthorized && sanitizeBadgeCount > 0 && (
               <span className="nav-badge-count" aria-label={`${sanitizeBadgeCount} device(s) need attention`}>
                 {sanitizeBadgeCount}
               </span>
@@ -4650,14 +4916,24 @@ function App() {
 
           <button
             type="button"
-            className={`screen-nav-btn${screen === "attestation" ? " is-active" : ""}`}
+            className={`screen-nav-btn${screen === "attestation" ? " is-active" : ""}${!operatorAuthorized ? " is-locked" : ""}`}
             aria-current={screen === "attestation" ? "page" : undefined}
-            title="Step 5 (Optional): Record 14-point technician physical inspection checks & defect notes, and download a standalone stamped OPERATOR ATTESTED PDF."
-            data-tip="Step 5 (Optional): Physical grading checklist + standalone stamped Attestation PDF."
+            disabled={!operatorAuthorized}
+            title={
+              operatorAuthorized
+                ? "Step 6 (Optional): Record 14-point technician physical inspection checks & defect notes, and download a standalone stamped OPERATOR ATTESTED PDF."
+                : "Locked: Authorize your active technician via Company Email OTP on Step 1 (Operator & Company) first."
+            }
+            data-tip={
+              operatorAuthorized
+                ? "Step 6 (Optional): Physical grading checklist + standalone stamped Attestation PDF."
+                : "Locked until Step 1 (Operator & Company) Company Email OTP approval is completed."
+            }
             data-tip-pos="bottom"
             onClick={() => openScreen("attestation")}
           >
-            <span className="nav-step-num">5</span>
+            <span className="nav-step-num">6</span>
+            {!operatorAuthorized && <span className="nav-lock-icon" aria-hidden="true">🔒</span>}
             Physical Check
             <span className="nav-optional-tag">Optional</span>
           </button>
@@ -4666,18 +4942,38 @@ function App() {
             type="button"
             className={`screen-nav-btn${screen === "ledger" ? " is-active" : ""}`}
             aria-current={screen === "ledger" ? "page" : undefined}
-            title="Step 6: Inspect the tamper-evident hash-chained workstation scan credit & audit ledger."
-            data-tip="Step 6: View every scan credit debit and hash-verified workstation audit record."
+            title="Step 7: Inspect the tamper-evident hash-chained workstation scan credit & audit ledger."
+            data-tip="Step 7: View every scan credit debit and hash-verified workstation audit record."
             data-tip-pos="bottom"
             onClick={() => openScreen("ledger")}
           >
-            <span className="nav-step-num">6</span>
+            <span className="nav-step-num">7</span>
             Credit Ledger
           </button>
         </div>
       </nav>
 
-      {screen === "guide" ? (
+      {screen === "operator" ? (
+        <div className="workspace">
+          <OperatorAuthScreen
+            session={operatorSession}
+            loading={operatorSessionLoading}
+            busy={operatorAuthBusy}
+            error={operatorAuthError}
+            notice={operatorAuthNotice}
+            challenge={operatorOtpChallenge}
+            onRequestOtp={handleRequestOperatorOtp}
+            onVerifyOtp={handleVerifyOperatorOtp}
+            onEndShift={handleEndOperatorShift}
+            onRefreshSession={refreshOperatorSession}
+            onProceedToPreCheck={() => openScreen("precheck")}
+            onOpenSetupGuide={() => {
+              setScreen("guide");
+              void refreshIntelligenceStatus(activeSerialRef.current.trim() || connectedDevices[0]?.serial);
+            }}
+          />
+        </div>
+      ) : screen === "guide" ? (
         <div className="workspace">
           <SetupGuideScreen
             connectedDevices={connectedDevices
@@ -4697,6 +4993,7 @@ function App() {
             aiBusy={aiBusy}
             aiDiagnosis={aiDiagnosis}
             remediationNotice={remediationNotice}
+            operatorAuthorized={operatorAuthorized}
             onRefreshIntelligence={() =>
               void refreshIntelligenceStatus(activeSerialRef.current.trim() || connectedDevices[0]?.serial)
             }
@@ -4705,7 +5002,7 @@ function App() {
             onExecuteSafeAction={(targetSerial, actionId) =>
               void handleExecuteSafeRemediation(targetSerial, actionId)
             }
-            onGoToPreCheck={() => setScreen("precheck")}
+            onGoToPreCheck={() => openScreen(operatorAuthorized ? "precheck" : "operator")}
           />
         </div>
       ) : screen === "precheck" ? (
@@ -4714,7 +5011,8 @@ function App() {
             slots={preCheckSlots}
             selectedSlotCode={precheckSlotCode}
             operatorId={activeOperatorId}
-            onOperatorIdChange={(val) => handleSaveOperator(val)}
+            companyName={activeOperatorShift?.companyName}
+            approvalRef={activeOperatorShift?.approvalRef}
             onSelectSlot={(slotCode, targetSerial) => {
               setPrecheckSlotCode(slotCode);
               if (targetSerial) {
@@ -4808,7 +5106,9 @@ function App() {
           selectedSlotIndex={attestationSlotIndex}
           onSelectSlot={setAttestationSlotIndex}
           activeOperatorId={activeOperatorId}
-          onOpenOperatorModal={() => void handleOpenOperatorModal()}
+          companyName={activeOperatorShift?.companyName}
+          facilityLocation={activeOperatorShift?.facilityLocation}
+          approvalRef={activeOperatorShift?.approvalRef}
           onRecordAttestation={handleRecordAttestationFromScreen}
           onDownloadAttestationPdf={handleDownloadAttestationPdf}
           onOpenReportsFolder={() => void handleOpenReportsFolder()}
@@ -4846,7 +5146,7 @@ function App() {
         </h1>
 
         <p className="workflow-note">
-          Step 3 of 6 — Inspect up to 50 connected Android phones in parallel, generate tamper-evident hardware and application inventory PDFs, then move to <strong>Erase &amp; Verify</strong> (Step 4) for zero-touch sanitization.
+          Step 4 of 7 — Inspect up to 50 connected Android phones in parallel, generate tamper-evident hardware and application inventory PDFs, then move to <strong>Erase &amp; Verify</strong> (Step 5) for zero-touch sanitization.
         </p>
 
         {licensePresent === true && licenseScansRemaining !== null && licenseScansRemaining <= 0 && (

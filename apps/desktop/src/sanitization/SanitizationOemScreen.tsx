@@ -273,8 +273,10 @@ export function SanitizationOemScreen({
               type="button"
               className="btn btn-secondary btn-compact"
               onClick={onBackToInspection}
+              title="Return to Step 4 (Device Scan) to inspect connected devices."
+              data-tip="Go back to Step 4: Device Scan."
             >
-              &larr; Back to Inspection
+              &larr; Back to Device Scan
             </button>
             <button
               type="button"
@@ -285,7 +287,7 @@ export function SanitizationOemScreen({
             </button>
           </div>
           <p className="workflow-note">
-            Slot-isolated zero-touch sanitization, Multi-OEM readiness (Android 8–16), live post-reboot verification, and automatic Device Closure Reports. Every action below applies strictly to the selected target slot.
+            Step 5 of 7 — Slot-isolated zero-touch sanitization, Multi-OEM readiness (Android 8–16), live post-reboot verification, and automatic Device Closure Reports. Every action below applies strictly to the selected target slot.
           </p>
         </div>
       </div>
@@ -452,7 +454,7 @@ export function SanitizationOemScreen({
                     <HelpTip
                       label="About Multi-OEM Readiness"
                       heading="Multi-OEM Sanitization Readiness"
-                      explanation="Checks Android OS and manufacturer locks (FRP accounts, OEM Developer switches, cloned users, and Device Owner status) before wiping. You can also clear these ahead of time on Step 2 (Pre-Check)."
+                      explanation="Checks Android OS and manufacturer locks (FRP accounts, OEM Developer switches, cloned users, and Device Owner status) before wiping. You can also clear these ahead of time on Step 3 (Pre-Check)."
                     />
                   </h3>
                   <p className="san-card-sub">

@@ -2956,21 +2956,59 @@ td.col-stage.hue-green .stage-seg {
 
 
 
-/* ---- v3.0.0 6-Page Single-Row Sequential Navigation Polish ---- */
+/* ---- v3.0.0 7-Page Single-Row Sequential Navigation Polish ---- */
 .screen-nav-inner {
   display: flex;
   flex-wrap: nowrap;
   overflow-x: auto;
   scrollbar-width: thin;
-  gap: 0.45rem;
+  gap: 0.38rem;
 }
 
 .screen-nav-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.42rem;
+  gap: 0.38rem;
   flex: none;
   white-space: nowrap;
+}
+
+.screen-nav-btn.is-locked {
+  opacity: 0.56;
+  cursor: not-allowed;
+  background: #f8fafc;
+  color: #64748b;
+}
+
+.nav-lock-icon {
+  font-size: 0.72rem;
+  line-height: 1;
+}
+
+.nav-verified-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #d1fae5;
+  color: #065f46;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.nav-required-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 0.66rem;
+  font-weight: 800;
+  line-height: 1.2;
 }
 
 .nav-step-num {
