@@ -411,10 +411,11 @@ intelligenceRoutes.post("/intelligence/telemetry", async (c) => {
 });
 
 /**
- * Active Google AI Studio Free-Tier models (tried in order; falls back cleanly
- * to CYVRA's deterministic multi-OEM knowledge engine if unavailable or rate-limited).
+ * Active Google AI Studio Free-Tier models ordered for low-latency (<3s) workstation replies
+ * inside CYVRA's 8-second desktop timeout; falls back cleanly to CYVRA's built-in
+ * deterministic multi-OEM knowledge engine if unavailable or rate-limited.
  */
-const GEMINI_COPILOT_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"] as const;
+const GEMINI_COPILOT_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"] as const;
 
 /**
  * POST /v1/intelligence/diagnose
@@ -479,8 +480,12 @@ intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
               responseMimeType: "application/json",
+              thinkingConfig: {
+                thinkingLevel: "LOW",
+              },
             },
           }),
+          signal: AbortSignal.timeout(6500),
         },
       );
 
