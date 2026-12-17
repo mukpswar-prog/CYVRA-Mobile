@@ -411,10 +411,17 @@ intelligenceRoutes.post("/intelligence/telemetry", async (c) => {
 });
 
 /**
+ * Active Google AI Studio Free-Tier Flash models (tried in order; falls back cleanly
+ * to CYVRA's deterministic multi-OEM knowledge engine if unavailable or rate-limited).
+ */
+const GEMINI_COPILOT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"] as const;
+
+/**
  * POST /v1/intelligence/diagnose
  * Cloud AI Troubleshooting Copilot (Zero-PII + Strict Signed-Action Allowlist).
- * Uses Gemini 2.5 Flash when `GEMINI_API_KEY` is configured on the Worker;
- * falls back cleanly to deterministic multi-OEM knowledge guidance otherwise.
+ * Uses Gemini 3.8 Flash (with Gemini 3.5 Flash-Lite fallback) when `GEMINI_API_KEY`
+ * is configured on the Worker; falls back cleanly to deterministic multi-OEM
+ * knowledge guidance otherwise.
  */
 intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -458,29 +465,40 @@ intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
       `Operator question: ${input.operatorQuestion || "Explain prerequisite or fix for this device."}`,
     ].join("\n");
 
-    const geminiResp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.2,
+    let text: string | undefined;
+    for (const model of GEMINI_COPILOT_MODELS) {
+      const geminiResp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
           },
-        }),
-      },
-    );
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.2,
+            },
+          }),
+        },
+      );
 
-    if (!geminiResp.ok) {
-      return c.json(fallback);
+      if (!geminiResp.ok) {
+        continue;
+      }
+
+      const geminiJson = (await geminiResp.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const candidateText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (candidateText) {
+        text = candidateText;
+        break;
+      }
     }
 
-    const geminiJson = (await geminiResp.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const text = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) return c.json(fallback);
 
     const parsed = JSON.parse(text) as Partial<DiagnosisOutput>;
