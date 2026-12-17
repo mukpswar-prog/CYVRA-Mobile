@@ -83,6 +83,9 @@ enum class HostCommand {
     SYNC_FLEET_PLAYBOOKS,
     AI_TROUBLESHOOT_DEVICE,
     EXECUTE_SAFE_REMEDIATION,
+
+    // v3.0.0 OTP-Verified Customer Company & Technician Shift Attribution
+    SET_OPERATOR_CONTEXT,
 }
 
 enum class HostResponseStatus {

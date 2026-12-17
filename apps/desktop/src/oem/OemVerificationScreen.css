@@ -46,28 +46,36 @@
   flex-wrap: wrap;
 }
 
-.oem-operator-box {
+.oem-verified-shift-pill {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 1px;
+  padding: 0.42rem 0.78rem;
+  border-radius: 9px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  max-width: 300px;
 }
 
-.oem-operator-box span {
-  font-size: 0.71rem;
-  font-weight: 700;
-  color: #475569;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+.oem-verified-label {
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #047857;
 }
 
-.oem-operator-box input {
-  min-width: 195px;
-  padding: 0.48rem 0.72rem;
-  border-radius: 8px;
-  border: 1px solid #cbd5e1;
-  font-size: 0.84rem;
-  font-weight: 600;
+.oem-verified-shift-pill strong {
+  font-size: 0.8rem;
   color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oem-verified-shift-pill small {
+  font-size: 0.68rem;
+  color: #065f46;
+  font-weight: 600;
 }
 
 .oem-verify-all-btn {

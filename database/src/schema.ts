@@ -843,6 +843,96 @@ export const oemPlaybookTelemetry = pgTable(
   ],
 );
 
+/**
+ * Customer organization profile bound to a licensed workstation (`mobile_serials.id`).
+ * Printed onto every CYVRA Mobile PDF report so audits show exact company, facility,
+ * location, and regulatory ID alongside CYVRA MOBILE / CYVORIQ Solutions provenance.
+ */
+export const companyProfiles = pgTable(
+  "company_profiles",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    serialId: uuid("serial_id")
+      .notNull()
+      .references(() => mobileSerials.id, { onDelete: "cascade" }),
+    companyName: text("company_name").notNull(),
+    facilityLocation: text("facility_location").notNull(),
+    branchCode: text("branch_code"),
+    registrationId: text("registration_id"),
+    registeredEmail: text("registered_email").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [uniqueIndex("uq_company_profiles_serial_id").on(table.serialId)],
+);
+
+/**
+ * Short-lived 6-digit OTP challenges sent strictly to the customer company's
+ * registered licence email (`mobile_serials.customer_email`) to authorize a
+ * specific technician shift inside that organization.
+ */
+export const operatorOtpChallenges = pgTable(
+  "operator_otp_challenges",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    serialId: uuid("serial_id")
+      .notNull()
+      .references(() => mobileSerials.id, { onDelete: "cascade" }),
+    registeredEmail: text("registered_email").notNull(),
+    companyName: text("company_name").notNull(),
+    facilityLocation: text("facility_location").notNull(),
+    branchCode: text("branch_code"),
+    registrationId: text("registration_id"),
+    technicianName: text("technician_name").notNull(),
+    employeeId: text("employee_id").notNull(),
+    role: text("role").notNull(),
+    shiftBatchRef: text("shift_batch_ref"),
+    codeHash: text("code_hash").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index("idx_operator_otp_serial_id").on(table.serialId)],
+);
+
+/**
+ * Immutable 12-hour technician shift approval audit log in Neon DB.
+ * Records every authorized operator shift inside a customer's licensed company.
+ */
+export const operatorShiftApprovals = pgTable(
+  "operator_shift_approvals",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    approvalRef: text("approval_ref").notNull(),
+    serialId: uuid("serial_id")
+      .notNull()
+      .references(() => mobileSerials.id, { onDelete: "cascade" }),
+    registeredEmail: text("registered_email").notNull(),
+    companyName: text("company_name").notNull(),
+    facilityLocation: text("facility_location").notNull(),
+    branchCode: text("branch_code"),
+    registrationId: text("registration_id"),
+    technicianName: text("technician_name").notNull(),
+    employeeId: text("employee_id").notNull(),
+    role: text("role").notNull(),
+    shiftBatchRef: text("shift_batch_ref"),
+    hostFingerprint: text("host_fingerprint"),
+    approvedAt: timestamp("approved_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("uq_operator_shift_approval_ref").on(table.approvalRef),
+    index("idx_operator_shift_serial_id").on(table.serialId),
+  ],
+);
+
 export type ReportRow = typeof reports.$inferSelect;
 export type ReportManifestRow = typeof reportManifests.$inferSelect;
 export type MobileSerialRow = typeof mobileSerials.$inferSelect;
@@ -850,3 +940,5 @@ export type StaffOperatorRow = typeof staffOperators.$inferSelect;
 export type PaymentRow = typeof payments.$inferSelect;
 export type AuditEventRow = typeof auditEvents.$inferSelect;
 export type OemPlaybookTelemetryRow = typeof oemPlaybookTelemetry.$inferSelect;
+export type CompanyProfileRow = typeof companyProfiles.$inferSelect;
+export type OperatorShiftApprovalRow = typeof operatorShiftApprovals.$inferSelect;

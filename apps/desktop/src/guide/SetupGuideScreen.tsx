@@ -74,6 +74,7 @@ interface SetupGuideScreenProps {
   onAskAi: (serial: string | null, question: string, errorSignature?: string) => void;
   onExecuteSafeAction: (serial: string, actionId: string) => void;
   onGoToPreCheck: () => void;
+  operatorAuthorized?: boolean;
 }
 
 interface OemPlaybookGuide {
@@ -215,6 +216,7 @@ export function SetupGuideScreen({
   onAskAi,
   onExecuteSafeAction,
   onGoToPreCheck,
+  operatorAuthorized = true,
 }: SetupGuideScreenProps) {
   const [selectedBrand, setSelectedBrand] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -249,7 +251,7 @@ export function SetupGuideScreen({
       {/* HERO BANNER */}
       <div className="guide-hero">
         <div className="guide-hero-copy">
-          <span className="guide-kicker">STEP 1 OF 6 · OPERATIONAL PREREQUISITES &amp; ADAPTIVE OEM INTELLIGENCE</span>
+          <span className="guide-kicker">STEP 2 OF 7 · OPERATIONAL PREREQUISITES &amp; ADAPTIVE OEM INTELLIGENCE</span>
           <h2>Universal Android Setup Guide &amp; Self-Learning AI Assistant</h2>
           <p>
             Everything an operator needs to prepare any Android phone (Android 8 to Android 16 across Samsung, OPPO,
@@ -262,11 +264,19 @@ export function SetupGuideScreen({
             type="button"
             className="guide-primary-btn"
             onClick={onGoToPreCheck}
-            title="Move to Step 2: verify all connected devices across all 50 bench slots before scanning."
-            data-tip="Open the 50-slot Pre-Check (OEM) screen to verify every plugged-in phone before scanning."
+            title={
+              operatorAuthorized
+                ? "Move to Step 3: verify all connected devices across all 50 bench slots before scanning."
+                : "Return to Step 1 (Operator & Company) to verify your company OTP and unlock Steps 3–6."
+            }
+            data-tip={
+              operatorAuthorized
+                ? "Open the 50-slot Pre-Check (OEM) screen (Step 3) to verify every plugged-in phone before scanning."
+                : "Authorize your 12-hour shift via Company Email OTP on Step 1 to unlock Pre-Check & Scanning."
+            }
             data-tip-pos="bottom"
           >
-            Next: Open Pre-Check (OEM) →
+            {operatorAuthorized ? "Next: Open Pre-Check (OEM) →" : "Step 1: Authorize Operator Shift →"}
           </button>
         </div>
       </div>

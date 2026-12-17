@@ -7,7 +7,8 @@ interface OemVerificationScreenProps {
   slots: SanitizationSlotSummary[];
   selectedSlotCode: string;
   operatorId: string;
-  onOperatorIdChange: (value: string) => void;
+  companyName?: string;
+  approvalRef?: string;
   onSelectSlot: (slotCode: string, serial: string | null) => void;
   verifyAllBusy: boolean;
   onVerifyAllConnected: () => void;
@@ -24,7 +25,8 @@ export function OemVerificationScreen({
   slots,
   selectedSlotCode,
   operatorId,
-  onOperatorIdChange,
+  companyName,
+  approvalRef,
   onSelectSlot,
   verifyAllBusy,
   onVerifyAllConnected,
@@ -75,10 +77,10 @@ export function OemVerificationScreen({
 
   return (
     <section className="oem-precheck-shell" aria-label="OEM Verification and 50-Device Pre-Check">
-      {/* HEADER + PERSISTENT OPERATOR ID BAR */}
+      {/* HEADER + VERIFIED SHIFT ATTRIBUTION */}
       <div className="oem-top-bar">
         <div>
-          <span className="oem-kicker">STEP 2 OF 6 · 50-DEVICE MULTI-OS PRE-FLIGHT GATE (BEFORE SCANNING)</span>
+          <span className="oem-kicker">STEP 3 OF 7 · 50-DEVICE MULTI-OS PRE-FLIGHT GATE (BEFORE SCANNING)</span>
           <h2>
             OEM Verification &amp; Readiness Pre-Check
             <HelpTip
@@ -93,21 +95,19 @@ export function OemVerificationScreen({
         </div>
 
         <div className="oem-top-controls">
-          <label
-            className="oem-operator-box"
-            title="Enter your Technician Name or Employee ID once. CYVRA stamps this Operator ID automatically onto every Hardware, App, Sanitization, Closure, and Attestation PDF."
-            data-tip="Saved automatically for this session and stamped onto every PDF report instead of 'unspecified-operator'."
+          <div
+            className="oem-verified-shift-pill"
+            title="Verified via Company Email OTP on Step 1 (Operator & Company). To switch technicians, return to Step 1."
+            data-tip="OTP-verified technician & company attribution active for this 12-hour shift (manage on Step 1)."
             data-tip-pos="bottom"
           >
-            <span>Technician / Operator ID</span>
-            <input
-              type="text"
-              value={operatorId}
-              onChange={(e) => onOperatorIdChange(e.target.value)}
-              placeholder="e.g., TECH-01 / Rajesh K."
-              aria-label="Technician Operator ID"
-            />
-          </label>
+            <span className="oem-verified-label">✓ VERIFIED SHIFT</span>
+            <strong>
+              {operatorId || "Authorized Operator"}
+              {companyName ? ` · ${companyName}` : ""}
+            </strong>
+            {approvalRef && <small>{approvalRef}</small>}
+          </div>
 
           <button
             type="button"
@@ -127,8 +127,8 @@ export function OemVerificationScreen({
             type="button"
             className="oem-proceed-btn"
             onClick={onProceedToScan}
-            title="Move to Step 3 (Device Scan) to run parallel Hardware & Application Scans."
-            data-tip="Proceed to Device Scan (Step 3) once your connected devices are verified."
+            title="Move to Step 4 (Device Scan) to run parallel Hardware & Application Scans."
+            data-tip="Proceed to Device Scan (Step 4) once your connected devices are verified."
             data-tip-pos="bottom"
           >
             Next: Device Scan →
@@ -436,7 +436,7 @@ export function OemVerificationScreen({
                     type="button"
                     className="oem-act-btn"
                     onClick={onOpenSetupGuide}
-                    title="Jump to Step 1 (Setup Guide) for brand-specific photos/menu instructions and troubleshooting."
+                    title="Jump to Step 2 (Setup Guide) for brand-specific photos/menu instructions and troubleshooting."
                     data-tip="View detailed What/Where/How/Why instructions for this phone brand."
                   >
                     View OEM Guide

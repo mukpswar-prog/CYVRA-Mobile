@@ -30,7 +30,9 @@ export interface OperatorAttestationScreenProps {
   selectedSlotIndex: number;
   onSelectSlot: (index: number) => void;
   activeOperatorId: string;
-  onOpenOperatorModal: () => void;
+  companyName?: string;
+  facilityLocation?: string;
+  approvalRef?: string;
   onRecordAttestation: (
     serial: string,
     answers: Record<string, string>,
@@ -74,7 +76,9 @@ export function OperatorAttestationScreen({
   selectedSlotIndex,
   onSelectSlot,
   activeOperatorId,
-  onOpenOperatorModal,
+  companyName,
+  facilityLocation,
+  approvalRef,
   onRecordAttestation,
   onDownloadAttestationPdf,
   onOpenReportsFolder,
@@ -201,33 +205,16 @@ export function OperatorAttestationScreen({
                 type="button"
                 className="btn btn-secondary btn-compact"
                 onClick={onBackToInspection}
-                title="Return to Step 3 (Device Scan) to inspect connected devices."
-                data-tip="Go back to Device Scan (Step 3)."
+                title="Return to Step 4 (Device Scan) to inspect connected devices."
+                data-tip="Go back to Device Scan (Step 4)."
               >
                 &larr; Back to Device Scan
               </button>
             )}
           </div>
           <p className="workflow-note">
-            Optional human physical inspection for bench slots CYVRA.01–CYVRA.50. Devices can complete sanitization and Device Closure Reports with or without attestation. Recording an attestation generates a <strong>separate standalone PDF report with an Official OPERATOR ATTESTED Seal Stamp</strong>.
+            Step 6 of 7 (Optional) — Human physical inspection for bench slots CYVRA.01–CYVRA.50. Devices can complete sanitization and Device Closure Reports with or without attestation. Recording an attestation generates a <strong>separate standalone PDF report with an Official OPERATOR ATTESTED Seal Stamp</strong>.
           </p>
-        </div>
-
-        <div className="operator-identity-badge">
-          <span className="card-label">Active Technician</span>
-          <div className="operator-identity-row">
-            <strong className={activeOperatorId ? "operator-name" : "operator-missing"}>
-              {activeOperatorId ? activeOperatorId : "Unspecified Operator"}
-            </strong>
-            <button
-              type="button"
-              className="btn btn-secondary btn-compact"
-              onClick={onOpenOperatorModal}
-              title="Change or set the technician identity authoring this attestation"
-            >
-              {activeOperatorId ? "Switch" : "Set Operator"}
-            </button>
-          </div>
         </div>
       </div>
 
@@ -372,7 +359,11 @@ export function OperatorAttestationScreen({
                   </strong>
                   <div className="stamp-meta">
                     <span>SCORE: {summary.passed} PASS / {summary.failed} FAIL ({effectiveChecks.length})</span>
-                    <span>BY: {activeOperatorId || "OPERATOR"}</span>
+                    {companyName && (
+                      <span>ORG: {companyName}{facilityLocation ? ` (${facilityLocation})` : ""}</span>
+                    )}
+                    <span>BY: {activeOperatorId || "AUTHORIZED OPERATOR"}</span>
+                    {approvalRef && <span>APPROVAL: {approvalRef}</span>}
                     {currentSlot.checklistRecordedAt && (
                       <span>UTC: {currentSlot.checklistRecordedAt.slice(0, 19)}Z</span>
                     )}
@@ -547,14 +538,13 @@ export function OperatorAttestationScreen({
 
             <div className="attestation-submit-bar">
               <div className="submit-info">
-                {!activeOperatorId && (
-                  <span className="warning-text">⚠️ No Operator ID set. Click &ldquo;Set Operator&rdquo; above to stamp your name/ID on the official attestation seal.</span>
-                )}
-                {activeOperatorId && !allAnswered && (
+                {!allAnswered ? (
                   <span>Please answer all {effectiveChecks.length} checks ({summary.remaining} remaining).</span>
-                )}
-                {activeOperatorId && allAnswered && (
-                  <span className="success-text">✓ All {effectiveChecks.length} checks answered. Ready to seal &amp; issue Official ATTESTED PDF Report.</span>
+                ) : (
+                  <span className="success-text">
+                    ✓ All {effectiveChecks.length} checks answered. Ready to seal &amp; issue Official ATTESTED PDF Report
+                    {companyName ? ` for ${companyName}` : ""}.
+                  </span>
                 )}
               </div>
 
