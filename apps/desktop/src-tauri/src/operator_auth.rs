@@ -211,7 +211,7 @@ fn api_base_url() -> String {
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
 }

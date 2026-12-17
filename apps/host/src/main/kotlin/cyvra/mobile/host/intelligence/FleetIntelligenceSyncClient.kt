@@ -41,7 +41,7 @@ data class FleetSyncResult(
 class FleetIntelligenceSyncClient(
     private val baseUrl: String = resolveBaseUrl(),
     private val httpClient: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(5))
+        .connectTimeout(Duration.ofSeconds(15))
         .build(),
 ) {
     private val json = Json {
@@ -82,7 +82,7 @@ class FleetIntelligenceSyncClient(
             val postResult = runCatching {
                 val req = HttpRequest.newBuilder()
                     .uri(URI.create("$baseUrl/v1/intelligence/telemetry"))
-                    .timeout(Duration.ofSeconds(6))
+                    .timeout(Duration.ofSeconds(20))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(uploadBody.toString()))
                     .build()
@@ -107,7 +107,7 @@ class FleetIntelligenceSyncClient(
         val getResp = runCatching {
             val req = HttpRequest.newBuilder()
                 .uri(URI.create("$baseUrl/v1/intelligence/playbooks"))
-                .timeout(Duration.ofSeconds(6))
+                .timeout(Duration.ofSeconds(20))
                 .header("Accept", "application/json")
                 .GET()
                 .build()
@@ -183,7 +183,7 @@ class FleetIntelligenceSyncClient(
         val resp = runCatching {
             val req = HttpRequest.newBuilder()
                 .uri(URI.create("$baseUrl/v1/intelligence/diagnose"))
-                .timeout(Duration.ofSeconds(8))
+                .timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
                 .build()
