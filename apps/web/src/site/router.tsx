@@ -5,10 +5,43 @@ export function currentPath(): string {
   return raw === "" ? "/" : raw;
 }
 
+function scrollToHash(hash: string) {
+  const id = hash.replace(/^#/, "");
+  if (!id) return false;
+  const target = document.getElementById(id);
+  if (!target) return false;
+  const reduceMotion =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  target.scrollIntoView({
+    behavior: reduceMotion ? "auto" : "smooth",
+    block: "start",
+  });
+  return true;
+}
+
 export function navigate(to: string) {
-  if (to === currentPath() && !to.includes("#")) return;
-  window.history.pushState({}, "", to);
+  const [rawPath, hashPart] = to.split("#");
+  const normalizedTarget = (rawPath || "/").replace(/\/+$/, "") || "/";
+  const hash = hashPart ? `#${hashPart}` : "";
+
+  if (normalizedTarget === currentPath() && !hash) return;
+
+  window.history.pushState({}, "", `${normalizedTarget}${hash}`);
   window.dispatchEvent(new PopStateEvent("popstate"));
+
+  if (hash) {
+    // Allow React to commit route changes before scrolling to the target section.
+    window.requestAnimationFrame(() => {
+      if (!scrollToHash(hash)) {
+        window.setTimeout(() => {
+          scrollToHash(hash);
+        }, 60);
+      }
+    });
+    return;
+  }
+
   window.scrollTo(0, 0);
 }
 
@@ -29,6 +62,7 @@ export function Link(props: {
   className?: string;
   children: ReactNode;
   onClick?: () => void;
+  "aria-current"?: "page" | "step" | "location" | "date" | "time" | "true" | "false";
 }) {
   function onClick(event: MouseEvent<HTMLAnchorElement>) {
     if (
@@ -46,7 +80,12 @@ export function Link(props: {
     navigate(props.href);
   }
   return (
-    <a href={props.href} className={props.className} onClick={onClick}>
+    <a
+      href={props.href}
+      className={props.className}
+      aria-current={props["aria-current"]}
+      onClick={onClick}
+    >
       {props.children}
     </a>
   );
