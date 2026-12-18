@@ -32,10 +32,14 @@
 import { useEffect, useState } from "react";
 import "./styles.css";
 import { Notice } from "./components/kit";
+import { AiIntelligencePage } from "./pages/AiIntelligence";
 import { AuditPage } from "./pages/Audit";
 import { DashboardPage } from "./pages/Dashboard";
 import { LicencesPage } from "./pages/Licences";
+import { OemRadarPage } from "./pages/OemRadar";
+import { ReleasesPage } from "./pages/Releases";
 import { ReportsPage } from "./pages/Reports";
+import { ShiftsPage } from "./pages/Shifts";
 import { SignInPage } from "./pages/SignIn";
 import { StaffPage } from "./pages/Staff";
 import { Shell } from "./shell/Shell";
@@ -126,11 +130,16 @@ function Console() {
             setSeed(patch);
             setPage("licences");
           }}
+          onNavigate={setPage}
         />
       ) : null}
       {page === "licences" ? <LicencesPage initialQuery={seed} /> : null}
+      {page === "shifts" ? <ShiftsPage /> : null}
+      {page === "ai" ? <AiIntelligencePage /> : null}
+      {page === "oem" ? <OemRadarPage /> : null}
       {page === "staff" ? <StaffPage /> : null}
       {page === "reports" ? <ReportsPage /> : null}
+      {page === "releases" ? <ReleasesPage /> : null}
       {page === "audit" ? <AuditPage /> : null}
     </Shell>
   );

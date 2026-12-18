@@ -63,6 +63,9 @@ export const AUDIT_ACTIONS: readonly string[] = Object.freeze([
   "STAFF_ROLE_CHANGED",
   "STAFF_SUSPENDED",
   "STAFF_REVOKED",
+  "LICENCE_REQUESTED",
+  "SHIFT_REVOKED",
+  "PLAYBOOK_GOVERNANCE_UPDATED",
 ]);
 
 const ACTION_OPTIONS: readonly ChoiceOption[] = AUDIT_ACTIONS.map((value) => ({

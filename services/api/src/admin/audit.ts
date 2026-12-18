@@ -75,12 +75,10 @@ export type AuditExecutor = Pick<Database, "insert">;
 /** Entity types recorded in `audit_events.entity_type` (a free text column). */
 export const ENTITY_LICENCE = "licence";
 export const ENTITY_STAFF_OPERATOR = "staff_operator";
-/**
- * Aggregate events. Plan 53 requires "Log report generation", but a report is
- * about many rows at once, so naming any one of them would falsely imply that
- * a single licence had been specially touched.
- */
 export const ENTITY_LICENCE_EXPORT = "licence_export";
+export const ENTITY_OPERATOR_SHIFT = "operator_shift";
+export const ENTITY_OEM_PLAYBOOK = "oem_playbook";
+export const ENTITY_MANAGEMENT_EXPORT = "management_export";
 
 /**
  * The nil UUID (RFC 4122 §4.3) for `entity_id` on an aggregate event.
@@ -125,6 +123,9 @@ export const ROUTE = {
   suspendStaff: "POST /staff/:staffId/suspend",
   revokeStaff: "POST /staff/:staffId/revoke",
   exportLicences: "GET /reports/licences",
+  revokeShift: "POST /shifts/:approvalRef/revoke",
+  governPlaybook: "POST /intelligence/playbooks/:playbookId/governance",
+  exportManagementReport: "GET /reports/management/export",
 } as const;
 
 /**
@@ -176,6 +177,9 @@ export const ROUTE_ACTION_MAP: Readonly<Record<string, AuditAction>> =
     // export and must not appear in the trail as one.
     [ROUTE.exportLicences]: "EXPORT_GENERATED",
     [ROUTE.exportSerial]: "EXPORT_GENERATED",
+    [ROUTE.revokeShift]: "SHIFT_REVOKED",
+    [ROUTE.governPlaybook]: "PLAYBOOK_GOVERNANCE_UPDATED",
+    [ROUTE.exportManagementReport]: "EXPORT_GENERATED",
   });
 
 /**

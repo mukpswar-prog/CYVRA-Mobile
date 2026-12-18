@@ -62,13 +62,26 @@ export function SignInPage({ onSignedIn }: { onSignedIn: () => void }) {
 
   return (
     <div className="admin-root">
-      <div style={{ maxWidth: 440, margin: "64px auto", padding: "0 20px" }}>
+      <div style={{ maxWidth: 440, margin: "48px auto", padding: "0 16px" }}>
         <div className="card">
           <div className="card__head">
-            <div className="admin-brand__mark" style={{ color: "var(--ink)" }}>
-              CYVRA MOBILE
+            <div className="admin-signin-brand">
+              <img
+                src="/brand/cyvoriq-logo.png"
+                alt="CYVORIQ Solutions"
+                className="admin-logo"
+                width={44}
+                height={44}
+              />
+              <div>
+                <div className="admin-brand__mark" style={{ color: "var(--ink)" }}>
+                  CYVRA MOBILE
+                </div>
+                <p className="card__hint" style={{ margin: 0 }}>
+                  CYVORIQ Solutions · Enterprise Command Center
+                </p>
+              </div>
             </div>
-            <p className="card__hint">Licence operations console</p>
           </div>
 
           <div className="card__body">

@@ -51,7 +51,7 @@ app.use("*", async (c, next) => {
   return cors({
     origin: (origin) => (isAllowedOrigin(origin, c.env) ? origin : ""),
     credentials: true,
-    allowMethods: ["GET", "POST", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization", "X-Admin-Email"],
   })(c, next);
 });
@@ -79,6 +79,7 @@ app.get("/health", async (c) => {
     database: ok ? "connected" : "unreachable",
     mailConfigured: mailConfigured(c.env),
     mailFromHost: mailFromHost(c.env),
+    geminiConfigured: Boolean(c.env.GEMINI_API_KEY?.trim()),
     time: new Date().toISOString(),
   });
 });

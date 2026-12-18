@@ -359,6 +359,85 @@ export function csvToXlsx(csv: string, sheetName = "Licences"): Blob {
   });
 }
 
+/**
+ * Multi-sheet Executive Workbook built strictly from server-audited CSV packs.
+ * Every input sheet comes from `/admin/reports/management/export` so `EXPORT_GENERATED`
+ * audit logging applies to every single sheet included in the workbook.
+ */
+export function multiSheetXlsx(
+  sheets: ReadonlyArray<{ name: string; csv: string }>,
+): Blob {
+  const cleanSheets = (sheets.length > 0 ? sheets : [{ name: "Summary", csv: "Section,Metric,Value" }]).map(
+    (sheet, index) => {
+      const safeName =
+        sheet.name.replace(/[\\/?*[\]:]/g, "").slice(0, 31).trim() || `Sheet${index + 1}`;
+      const rows = trimTrailingBlank(parseCsv(sheet.csv));
+      return {
+        name: safeName,
+        id: index + 1,
+        path: `worksheets/sheet${index + 1}.xml`,
+        partName: `/xl/worksheets/sheet${index + 1}.xml`,
+        relId: `rId${index + 1}`,
+        xml: sheetXml(rows),
+      };
+    },
+  );
+
+  const overrides = cleanSheets
+    .map(
+      (s) =>
+        `<Override PartName="${s.partName}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+    )
+    .join("");
+
+  const contentTypes =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+    `<Default Extension="xml" ContentType="application/xml"/>` +
+    `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+    overrides +
+    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+    `</Types>`;
+
+  const workbook =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
+    `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    `<sheets>` +
+    cleanSheets
+      .map((s) => `<sheet name="${escapeXml(s.name)}" sheetId="${s.id}" r:id="${s.relId}"/>`)
+      .join("") +
+    `</sheets></workbook>`;
+
+  const stylesRelId = `rId${cleanSheets.length + 1}`;
+  const workbookRels =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    cleanSheets
+      .map(
+        (s) =>
+          `<Relationship Id="${s.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${s.path}"/>`,
+      )
+      .join("") +
+    `<Relationship Id="${stylesRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+    `</Relationships>`;
+
+  const entries: ZipEntry[] = [
+    { name: "[Content_Types].xml", content: contentTypes },
+    { name: "_rels/.rels", content: ROOT_RELS },
+    { name: "xl/workbook.xml", content: workbook },
+    { name: "xl/_rels/workbook.xml.rels", content: workbookRels },
+    { name: "xl/styles.xml", content: STYLES },
+    ...cleanSheets.map((s) => ({ name: `xl/${s.path}`, content: s.xml })),
+  ];
+
+  const bytes = zip(entries);
+  return new Blob([bytes as unknown as BlobPart], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+}
+
 /** Save a Blob under a filename. Shared by the CSV and XLSX buttons. */
 export function downloadBlob(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);

@@ -28,6 +28,7 @@
  */
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { AdminHttpError, adminClient } from "../client";
+import { ManagementBiPanel, type BiPackId } from "../components/ManagementBiTabs";
 import { Badge, EmptyState, Notice, Spinner } from "../components/kit";
 import { formatDateTime, istDay } from "../format/datetime";
 import { downloadBlob, csvToXlsx } from "../xlsx";
@@ -61,6 +62,7 @@ export function ReportsPage() {
   const [flash, setFlash] = useState<Flash | null>(null);
   const [exporting, setExporting] = useState<"csv" | "xlsx" | null>(null);
   const [nonce, setNonce] = useState(0);
+  const [activeTab, setActiveTab] = useState<"licences" | BiPackId>("licences");
 
   // Display-only narrowing over the preview.
   const [narrow, setNarrow] = useState("");
@@ -148,7 +150,86 @@ export function ReportsPage() {
 
   return (
     <div className="stack">
-      {flash ? (
+      <div className="tabs" role="tablist" aria-label="Reports & Executive BI Packs">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "licences"}
+          className="tab"
+          onClick={() => setActiveTab("licences")}
+        >
+          Licence Registry Report
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "commercial"}
+          className="tab"
+          onClick={() => setActiveTab("commercial")}
+        >
+          Commercial &amp; Funnel BI
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "ai_roi"}
+          className="tab"
+          onClick={() => setActiveTab("ai_roi")}
+        >
+          AI &amp; Self-Healing ROI
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "oem_upgrade"}
+          className="tab"
+          onClick={() => setActiveTab("oem_upgrade")}
+        >
+          OEM Upgrade Backlog
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "shifts"}
+          className="tab"
+          onClick={() => setActiveTab("shifts")}
+        >
+          Shift Governance BI
+        </button>
+      </div>
+
+      {activeTab !== "licences" ? (
+        <>
+          <form className="card toolbar" onSubmit={applyRange}>
+            <label className="field" style={{ marginBottom: 0, width: 170 }}>
+              <span className="field__label">From</span>
+              <input
+                className="input"
+                type="date"
+                value={from}
+                max={to}
+                onChange={(event) => setFrom(event.target.value)}
+              />
+            </label>
+            <label className="field" style={{ marginBottom: 0, width: 170 }}>
+              <span className="field__label">To</span>
+              <input
+                className="input"
+                type="date"
+                value={to}
+                min={from}
+                onChange={(event) => setTo(event.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn">
+              Apply range
+            </button>
+          </form>
+          <ManagementBiPanel pack={activeTab} from={from} to={to} />
+        </>
+      ) : (
+        <>
+          {flash ? (
         <Notice kind={flash.kind}>
           <span>{flash.text}</span>{" "}
           <button type="button" className="btn btn--sm" onClick={() => setFlash(null)}>
@@ -316,6 +397,8 @@ export function ReportsPage() {
           </div>
         ) : null}
       </section>
+        </>
+      )}
     </div>
   );
 }
