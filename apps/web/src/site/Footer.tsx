@@ -5,16 +5,14 @@ export function Footer() {
     <footer className="site-footer">
       <div className="site-footer-grid">
         <div className="site-footer-brand">
-          <div className="site-footer-logo-wrap">
-            <img
-              src="/brand/cyvoriq-logo.png"
-              alt="CYVORIQ Solutions — CYVRA Mobile"
-              className="site-logo site-logo-footer"
-              width={52}
-              height={52}
-              loading="lazy"
-            />
-          </div>
+          <img
+            src="/brand/cyvoriq-logo.png"
+            alt="CYVORIQ Solutions — CYVRA Mobile"
+            className="site-logo site-logo-footer"
+            width={56}
+            height={56}
+            loading="lazy"
+          />
           <p className="site-markline">CYVRA Mobile v3.0.0</p>
           <p>AI-Enabled Device Verification, Zero-Touch Sanitization &amp; Audit Evidence.</p>
           <p className="muted small">CYVORIQ Solutions Pvt. Ltd. · India</p>
