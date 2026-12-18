@@ -120,11 +120,15 @@ body {
   width: auto;
   display: block;
   object-fit: contain;
+  background: transparent;
 }
 
 .site-logo-footer {
-  height: 50px;
+  height: 58px;
   width: auto;
+  margin-bottom: 10px;
+  background: transparent;
+  filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.22));
 }
 
 .site-brand-text {
@@ -1342,16 +1346,6 @@ body {
   display: grid;
   grid-template-columns: 1.5fr repeat(4, minmax(0, 1fr));
   gap: 24px;
-}
-
-.site-footer-logo-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: #ffffff;
-  padding: 8px 12px;
-  border-radius: 12px;
-  margin-bottom: 10px;
 }
 
 .site-footer h3 {
