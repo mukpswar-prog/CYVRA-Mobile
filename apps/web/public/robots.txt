@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /devices
+Disallow: /settings
+Disallow: /sign-in
+Disallow: /create-account
+Disallow: /verify-email
+
+Sitemap: https://cyvoriq.co.in/sitemap.xml

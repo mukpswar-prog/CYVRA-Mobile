@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Link } from "./router";
+import { useEffect, useRef, useState } from "react";
+import { Link, usePath } from "./router";
 
 const howItWorks = [
   { href: "/how-it-works", label: "How It Works" },
@@ -9,16 +9,57 @@ const howItWorks = [
 ];
 
 export function Header(props: { signedIn?: boolean }) {
+  const path = usePath();
   const [open, setOpen] = useState(false);
+  const [dropOpen, setDropOpen] = useState(false);
+  const dropRef = useRef<HTMLDivElement>(null);
+
+  const isHowItWorksActive = howItWorks.some((item) => item.href === path);
+
+  useEffect(() => {
+    setOpen(false);
+    setDropOpen(false);
+  }, [path]);
+
+  useEffect(() => {
+    if (!dropOpen && !open) return;
+
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setDropOpen(false);
+        setOpen(false);
+      }
+    }
+
+    function onPointerDown(event: MouseEvent) {
+      if (dropRef.current && !dropRef.current.contains(event.target as Node)) {
+        setDropOpen(false);
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [dropOpen, open]);
+
+  function closeAll() {
+    setOpen(false);
+    setDropOpen(false);
+  }
 
   return (
     <header className="site-header">
       <div className="site-header-inner">
-        <Link href="/" className="site-brand" onClick={() => setOpen(false)}>
+        <Link href="/" className="site-brand" onClick={closeAll}>
           <img
             src="/brand/cyvoriq-logo.png"
-            alt="CYVRA Mobile"
+            alt="CYVORIQ Solutions — CYVRA Mobile"
             className="site-logo"
+            width={44}
+            height={44}
           />
           <span className="site-brand-text">
             <strong>CYVRA Mobile</strong>
@@ -30,49 +71,94 @@ export function Header(props: { signedIn?: boolean }) {
           type="button"
           className="site-menu-btn"
           aria-expanded={open}
-          aria-label="Open menu"
+          aria-controls="site-primary-nav"
+          aria-label={open ? "Close navigation menu" : "Open navigation menu"}
           onClick={() => setOpen((value) => !value)}
         >
-          Menu
+          {open ? "Close" : "Menu"}
         </button>
 
-        <nav className={open ? "site-nav is-open" : "site-nav"} aria-label="Primary">
-          <Link href="/" onClick={() => setOpen(false)}>
+        <nav
+          id="site-primary-nav"
+          className={open ? "site-nav is-open" : "site-nav"}
+          aria-label="Primary"
+        >
+          <Link
+            href="/"
+            aria-current={path === "/" ? "page" : undefined}
+            onClick={closeAll}
+          >
             Home
           </Link>
-          <Link href="/platform" onClick={() => setOpen(false)}>
+          <Link
+            href="/platform"
+            aria-current={path === "/platform" ? "page" : undefined}
+            onClick={closeAll}
+          >
             Platform
           </Link>
-          <div className="site-drop">
-            <button type="button" className="site-drop-btn" aria-haspopup="true">
+          <div
+            ref={dropRef}
+            className={dropOpen ? "site-drop is-open" : "site-drop"}
+          >
+            <button
+              type="button"
+              className={
+                isHowItWorksActive ? "site-drop-btn is-active" : "site-drop-btn"
+              }
+              aria-expanded={dropOpen}
+              aria-controls="how-it-works-submenu"
+              onClick={() => setDropOpen((value) => !value)}
+            >
               How It Works
             </button>
-            <div className="site-drop-panel">
+            <div id="how-it-works-submenu" className="site-drop-panel">
               {howItWorks.map((item) => (
-                <Link key={item.href} href={item.href} onClick={() => setOpen(false)}>
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  aria-current={path === item.href ? "page" : undefined}
+                  onClick={closeAll}
+                >
                   {item.label}
                 </Link>
               ))}
             </div>
           </div>
-          <Link href="/station" onClick={() => setOpen(false)}>
+          <Link
+            href="/station"
+            aria-current={path === "/station" ? "page" : undefined}
+            onClick={closeAll}
+          >
             CYVRA Station
           </Link>
-          <Link href="/industries" onClick={() => setOpen(false)}>
+          <Link
+            href="/industries"
+            aria-current={path === "/industries" ? "page" : undefined}
+            onClick={closeAll}
+          >
             Industries
           </Link>
-          <Link href="/resources" onClick={() => setOpen(false)}>
+          <Link
+            href="/resources"
+            aria-current={path === "/resources" ? "page" : undefined}
+            onClick={closeAll}
+          >
             Resources
           </Link>
         </nav>
 
         <div className="site-actions">
           {props.signedIn ? (
-            <Link href="/dashboard" className="btn btn-primary" onClick={() => setOpen(false)}>
+            <Link href="/dashboard" className="btn btn-primary" onClick={closeAll}>
               Workspace
             </Link>
           ) : (
-            <Link href="/create-account" className="btn btn-primary" onClick={() => setOpen(false)}>
+            <Link
+              href="/create-account"
+              className="btn btn-primary"
+              onClick={closeAll}
+            >
               Get Started
             </Link>
           )}
