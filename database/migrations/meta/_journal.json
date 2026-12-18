@@ -92,6 +92,13 @@
       "when": 1797475000000,
       "tag": "0012_operator_authorizations",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797575000000,
+      "tag": "0013_ai_telemetry_and_governance",
+      "breakpoints": true
     }
   ]
 }

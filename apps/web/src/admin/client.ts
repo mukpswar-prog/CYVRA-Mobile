@@ -23,11 +23,18 @@
  */
 import { readStaffSession, writeStaffSession } from "../api";
 import type {
+  AdminPulseResponse,
+  ApiHealthResponse,
   AuditListResponse,
+  BuildManifestInfo,
+  IntelligenceSummaryResponse,
+  ManagementReportResponse,
   MeResponse,
+  PlaybookGovernanceStatus,
   ReportResponse,
   SerialListResponse,
   SerialRecordResponse,
+  ShiftsResponse,
   StaffListResponse,
 } from "./types";
 
@@ -423,6 +430,51 @@ export const adminClient = {
     post(`/admin/staff/${staffId}/suspend`, { reason }),
   revokeStaff: (staffId: string, reason: string) =>
     post(`/admin/staff/${staffId}/revoke`, { reason }),
+
+  /* Phase 2 — v3.0.0 Pulse, Shifts, AI Command Center & Management BI */
+  pulse: () => adminRequest<AdminPulseResponse>("/admin/overview/pulse"),
+
+  listShifts: (query = "") =>
+    adminRequest<ShiftsResponse>(`/admin/shifts${query ? `?${query}` : ""}`),
+
+  revokeShift: (approvalRef: string, reason: string) =>
+    post(`/admin/shifts/${encodeURIComponent(approvalRef)}/revoke`, { reason }),
+
+  intelligenceSummary: () =>
+    adminRequest<IntelligenceSummaryResponse>("/admin/intelligence/summary"),
+
+  governPlaybook: (playbookId: string, status: PlaybookGovernanceStatus, reason: string) =>
+    post(`/admin/intelligence/playbooks/${encodeURIComponent(playbookId)}/governance`, {
+      status,
+      reason,
+    }),
+
+  managementReport: (from: string, to: string) =>
+    adminRequest<ManagementReportResponse>(
+      `/admin/reports/management?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+    ),
+
+  managementExportCsv: (
+    pack: "executive_summary" | "commercial" | "ai_roi" | "oem_upgrade" | "shifts",
+    from: string,
+    to: string,
+  ) =>
+    adminRequest<string>(
+      `/admin/reports/management/export?pack=${encodeURIComponent(pack)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+      { headers: { Accept: "text/csv" } },
+    ),
+
+  health: async (): Promise<ApiHealthResponse> => {
+    const res = await fetch(`${API_URL}/health`, { credentials: "include" });
+    if (!res.ok) throw new AdminHttpError(res.status, `Health check failed (${res.status})`);
+    return (await res.json()) as ApiHealthResponse;
+  },
+
+  buildManifest: async (): Promise<BuildManifestInfo> => {
+    const res = await fetch("/build-manifest.json", { cache: "no-store" });
+    if (!res.ok) throw new Error(`Manifest unavailable (${res.status})`);
+    return (await res.json()) as BuildManifestInfo;
+  },
 
   logout: () => post("/admin/auth/logout", {}),
 };

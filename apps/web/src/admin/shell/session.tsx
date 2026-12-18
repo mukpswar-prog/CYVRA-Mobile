@@ -139,32 +139,35 @@ export function useSessionStateValue(): SessionState {
  * NAVIGATION
  * ------------------------------------------------------------------------ */
 
-export type PageId = "dashboard" | "licences" | "staff" | "reports" | "audit";
+export type PageId =
+  | "dashboard"
+  | "licences"
+  | "shifts"
+  | "ai"
+  | "oem"
+  | "reports"
+  | "releases"
+  | "staff"
+  | "audit";
 
 export interface NavItem {
   readonly id: PageId;
   readonly label: string;
   readonly permission: Permission;
   readonly icon: string;
+  readonly group: "Operations" | "Intelligence & Fleet" | "Governance";
 }
 
-/**
- * The five nav items, each with the permission that *reveals* it.
- *
- * `staff` is `serial:read` rather than `staff:manage`, matching the server:
- * `GET /admin/staff` is gated on `serial:read` (admin.ts:879) because the
- * roster carries no secrets and §41 has no "View staff" row - only "Manage
- * staff". Gating the *page* on `staff:manage` would hide a screen the server
- * serves to four roles; the invite / approve / suspend / revoke controls
- * inside it are gated on `staff:manage` instead, which is where §41's
- * Super-Admin-only rule actually applies.
- */
 export const NAV: readonly NavItem[] = Object.freeze([
-  { id: "dashboard", label: "Dashboard", permission: "serial:read", icon: "▦" },
-  { id: "licences", label: "Licences", permission: "serial:read", icon: "▤" },
-  { id: "staff", label: "Staff & Roles", permission: "serial:read", icon: "◇" },
-  { id: "reports", label: "Reports", permission: "report:export", icon: "⇩" },
-  { id: "audit", label: "Audit Log", permission: "audit:read", icon: "≡" },
+  { id: "dashboard", label: "Dashboard", permission: "serial:read", icon: "▦", group: "Operations" },
+  { id: "licences", label: "Licences", permission: "serial:read", icon: "▤", group: "Operations" },
+  { id: "shifts", label: "Shifts & Sites", permission: "serial:read", icon: "◎", group: "Operations" },
+  { id: "ai", label: "AI & Self-Healing", permission: "serial:read", icon: "✦", group: "Intelligence & Fleet" },
+  { id: "oem", label: "OEM & OS Radar", permission: "serial:read", icon: "◈", group: "Intelligence & Fleet" },
+  { id: "reports", label: "Management Reports", permission: "report:export", icon: "⇩", group: "Governance" },
+  { id: "releases", label: "Releases & Health", permission: "serial:read", icon: "▣", group: "Governance" },
+  { id: "staff", label: "Staff & Roles", permission: "serial:read", icon: "◇", group: "Governance" },
+  { id: "audit", label: "Audit Log", permission: "audit:read", icon: "≡", group: "Governance" },
 ]);
 
 /** Nav items this role may open, in display order. */

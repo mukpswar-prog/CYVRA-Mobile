@@ -220,3 +220,273 @@ export interface ReportResponse {
   count: number;
   rows: ReportRow[];
 }
+
+/* ------------------------------------------------------------------------ *
+ * PHASE 2 — V3.0.0 FLEET PULSE, CUSTOMER SHIFTS, AI COMMAND CENTER & BI
+ * ------------------------------------------------------------------------ */
+
+export interface AdminPulseResponse {
+  activeShiftsCount: number;
+  totalCompaniesCount: number;
+  otpFailures24h: number;
+  ai: {
+    totalExecutions: number;
+    firstTrySuccessRate: number;
+    selfHealEventsCount: number;
+    diagnosisCount30d: number;
+    cloudGeminiPercent: number;
+    avgDiagnosisLatencyMs: number;
+    unmitigatedOsAlertsCount: number;
+  };
+  health: {
+    apiEnv: string;
+    database: string;
+    mailConfigured: boolean;
+    mailFromHost: string | null;
+    geminiConfigured: boolean;
+  };
+  migrationPending?: boolean;
+}
+
+export interface ShiftApprovalRow {
+  id: string;
+  approvalRef: string;
+  serialId: string;
+  registeredEmail: string;
+  companyName: string;
+  facilityLocation: string;
+  branchCode: string | null;
+  registrationId: string | null;
+  technicianName: string;
+  employeeId: string;
+  role: string;
+  shiftBatchRef: string | null;
+  hostFingerprint: string | null;
+  status: "ACTIVE" | "EXPIRED" | "REVOKED";
+  approvedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface CompanyProfileRow {
+  id: string;
+  serialId: string;
+  companyName: string;
+  facilityLocation: string;
+  branchCode: string | null;
+  registrationId: string | null;
+  registeredEmail: string;
+  updatedAt: string | null;
+}
+
+export interface OtpAnomalyRow {
+  id: string;
+  registeredEmail: string;
+  companyName: string;
+  facilityLocation: string;
+  technicianName: string;
+  employeeId: string;
+  attempts: number;
+  consumedAt: string | null;
+  createdAt: string | null;
+}
+
+export interface ShiftsResponse {
+  summary: {
+    activeShifts: number;
+    totalShifts: number;
+    onboardedCompanies: number;
+    failedOtpAttempts24h: number;
+  };
+  shifts: ShiftApprovalRow[];
+  companies: CompanyProfileRow[];
+  otpAnomalies: OtpAnomalyRow[];
+  pagination: Pagination;
+  migrationPending?: boolean;
+}
+
+export type PlaybookGovernanceStatus = "ACTIVE" | "PINNED" | "QUARANTINED";
+
+export interface PlaybookRow {
+  id: string;
+  oemFamily: string;
+  manufacturer: string;
+  modelFamily: string;
+  androidApi: number;
+  androidLabel: string;
+  oemSkinMajor: number;
+  taskType: string;
+  strategyId: string;
+  errorSignature: string;
+  successes: number;
+  failures: number;
+  successRatePercent: number;
+  avgLatencyMs: number;
+  governanceStatus: PlaybookGovernanceStatus;
+  governanceNote: string | null;
+  governedBy: string | null;
+  governedAt: string | null;
+  updatedAt: string;
+}
+
+export interface SelfHealEventRow {
+  id: string;
+  oemFamily: string;
+  manufacturer: string;
+  modelFamily: string;
+  androidApi: number;
+  androidLabel: string;
+  oemSkinMajor: number;
+  taskType: string;
+  failedStrategyId: string | null;
+  winningStrategyId: string | null;
+  recovered: boolean;
+  errorSignature: string;
+  summary: string;
+  latencyMs: number;
+  appVersion: string;
+  createdAt: string;
+}
+
+export interface DiagnosisLogRow {
+  id: string;
+  oemFamily: string;
+  oemSkinName: string;
+  oemSkinVersion: string;
+  androidApi: number;
+  androidLabel: string;
+  errorSignature: string;
+  operatorQuestion: string;
+  headline: string;
+  source: string;
+  modelUsed: string;
+  confidencePercent: number;
+  latencyMs: number;
+  safeActions: string[];
+  createdAt: string;
+}
+
+export interface OemMatrixCell {
+  oemFamily: string;
+  androidApi: number;
+  androidLabel: string;
+  executions: number;
+  successes: number;
+  failures: number;
+  reliabilityPercent: number;
+  healCount: number;
+  diagnosisCount: number;
+  topErrorSignature: string;
+  status: "HEALTHY" | "WATCH" | "ACTION_NEEDED";
+}
+
+export interface RdBacklogItem {
+  key: string;
+  oemFamily: string;
+  androidApi: number;
+  androidLabel: string;
+  taskType: string;
+  errorSignature: string;
+  occurrences: number;
+  unrecoveredCount: number;
+  diagnosisCount: number;
+  priority: "HIGH" | "MEDIUM" | "LOW";
+  suggestedAction: string;
+}
+
+export interface IntelligenceSummaryResponse {
+  migrationPending?: boolean;
+  kpis: {
+    totalExecutions: number;
+    totalSuccesses: number;
+    totalFailures: number;
+    firstTrySuccessRate: number;
+    selfHealCount: number;
+    unmitigatedCount: number;
+    diagnosisCount: number;
+    cloudGeminiCount: number;
+    offlineEngineCount: number;
+    cloudGeminiPercent: number;
+    avgDiagnosisLatencyMs: number;
+    activePlaybooksCount: number;
+    pinnedPlaybooksCount: number;
+    quarantinedPlaybooksCount: number;
+    seedPlaybooksCount: number;
+  };
+  oemFamilies: string[];
+  playbooks: PlaybookRow[];
+  healingFeed: SelfHealEventRow[];
+  diagnosisFeed: DiagnosisLogRow[];
+  oemMatrix: OemMatrixCell[];
+  rdBacklog: RdBacklogItem[];
+}
+
+export interface ManagementReportResponse {
+  actor: string;
+  from: string;
+  to: string;
+  migrationPending?: boolean;
+  commercial: {
+    totalRequests: number;
+    paymentPending: number;
+    paid: number;
+    issued: number;
+    activeBound: number;
+    suspendedOrRevoked: number;
+    emailDeliveryFailures: number;
+    conversionRatePercent: number;
+    bySlab: Array<{ planCode: string; requests: number; issued: number; bound: number }>;
+    byPaymentMethod: Array<{ method: string; count: number }>;
+    byState: Array<{ state: string; count: number }>;
+  };
+  aiRoi: {
+    totalExecutions: number;
+    overallSuccessRatePercent: number;
+    selfHealRecoveries: number;
+    unmitigatedFailures: number;
+    diagnosisQueries: number;
+    cloudGeminiPercent: number;
+    avgDiagnosisLatencyMs: number;
+    estimatedBenchHoursSaved: number;
+    topHealedQuirks: SelfHealEventRow[];
+  };
+  oemUpgrade: {
+    oemMatrix: OemMatrixCell[];
+    rdBacklog: RdBacklogItem[];
+  };
+  shiftGovernance: {
+    onboardedCompanies: number;
+    totalShiftsInRange: number;
+    activeShiftsNow: number;
+    revokedShiftsInRange: number;
+    failedOtpAttemptsInRange: number;
+    byCompany: Array<{
+      companyName: string;
+      facilityLocation: string;
+      registeredEmail: string;
+      shifts: number;
+      activeNow: number;
+      uniqueTechnicians: number;
+    }>;
+  };
+}
+
+export interface ApiHealthResponse {
+  status: string;
+  service: string;
+  env: string;
+  database: string;
+  mailConfigured: boolean;
+  mailFromHost: string | null;
+  geminiConfigured?: boolean;
+  time: string;
+}
+
+export interface BuildManifestInfo {
+  state: string;
+  version: string | null;
+  sha256: string | null;
+  sizeBytes: number | null;
+  url: string | null;
+  releasedAt: string | null;
+}

@@ -2,7 +2,11 @@ import { and, count, desc, eq, gte, inArray, lte } from "drizzle-orm";
 import { deleteCookie, setCookie } from "hono/cookie";
 import { Hono } from "hono";
 import {
+  companyProfiles,
   mobileSerials,
+  oemPlaybookTelemetry,
+  operatorOtpChallenges,
+  operatorShiftApprovals,
   payments,
   paymentMethodEnum,
   staffOperators,
@@ -19,8 +23,15 @@ import {
   sha256Hex,
   timingSafeEqualHex,
 } from "./crypto";
-import { mailConfigured, sendLicenceEmail, sendOtpEmail } from "./email";
+import { mailConfigured, mailFromHost, sendLicenceEmail, sendOtpEmail } from "./email";
 import { istDay } from "./format/datetime";
+import {
+  loadIntelligenceData,
+  loadManagementBiData,
+  managementPackCsv,
+  normalizePlaybookStatus,
+  safeSelect,
+} from "./admin/intelligence";
 import type { Database } from "./db";
 import type { Env } from "./env";
 import {
@@ -39,6 +50,9 @@ import {
   AGGREGATE_ENTITY_ID,
   ENTITY_LICENCE,
   ENTITY_LICENCE_EXPORT,
+  ENTITY_MANAGEMENT_EXPORT,
+  ENTITY_OEM_PLAYBOOK,
+  ENTITY_OPERATOR_SHIFT,
   ENTITY_STAFF_OPERATOR,
   ROUTE,
   actionFor,
@@ -4011,6 +4025,428 @@ adminRoutes.get("/reports/licences", async (c) => {
     filters: filtersFor(parsed.spec),
     count: mapped.length,
     rows: mapped,
+  });
+});
+
+/* ========================================================================== *
+ * PHASE 2 — V3.0.0 FLEET PULSE, CUSTOMER SHIFTS, AI COMMAND CENTER & BI
+ * ========================================================================== */
+
+adminRoutes.get("/overview/pulse", async (c) => {
+  const admin = await requirePermission("serial:read")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const db = c.get("db");
+  const now = new Date();
+  const since24h = new Date(now.getTime() - 24 * 3_600_000);
+
+  const shiftsRes = await safeSelect(() =>
+    db.select().from(operatorShiftApprovals).orderBy(desc(operatorShiftApprovals.approvedAt)).limit(500),
+  );
+  const companiesRes = await safeSelect(() => db.select().from(companyProfiles).limit(500));
+  const otpRes = await safeSelect(() =>
+    db.select().from(operatorOtpChallenges).where(gte(operatorOtpChallenges.createdAt, since24h)).limit(500),
+  );
+  const intel = await loadIntelligenceData(db);
+
+  const activeShiftsCount = shiftsRes.rows.filter(
+    (s) => !s.revokedAt && s.expiresAt.getTime() > now.getTime(),
+  ).length;
+  const otpFailures24h = otpRes.rows.reduce((sum, r) => sum + (r.attempts ?? 0), 0);
+
+  return c.json({
+    activeShiftsCount,
+    totalCompaniesCount: companiesRes.rows.length,
+    otpFailures24h,
+    ai: {
+      totalExecutions: intel.kpis.totalExecutions,
+      firstTrySuccessRate: intel.kpis.firstTrySuccessRate,
+      selfHealEventsCount: intel.kpis.selfHealCount,
+      diagnosisCount30d: intel.kpis.diagnosisCount,
+      cloudGeminiPercent: intel.kpis.cloudGeminiPercent,
+      avgDiagnosisLatencyMs: intel.kpis.avgDiagnosisLatencyMs,
+      unmitigatedOsAlertsCount: intel.rdBacklog.filter((item) => item.priority === "HIGH").length,
+    },
+    health: {
+      apiEnv: c.env.API_ENV ?? "unknown",
+      database: "connected",
+      mailConfigured: mailConfigured(c.env),
+      mailFromHost: mailFromHost(c.env),
+      geminiConfigured: Boolean(c.env.GEMINI_API_KEY?.trim()),
+    },
+    migrationPending: intel.migrationPending || shiftsRes.missing || companiesRes.missing,
+  });
+});
+
+adminRoutes.get("/shifts", async (c) => {
+  const admin = await requirePermission("serial:read")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const db = c.get("db");
+  const q = (c.req.query("q") ?? "").trim().toLowerCase();
+  const statusFilter = (c.req.query("status") ?? "all").trim().toLowerCase();
+  if (!["all", "active", "expired", "revoked"].includes(statusFilter)) {
+    return c.json({ error: 'Invalid "status". Allowed: all, active, expired, revoked.' }, 400);
+  }
+  const pageRaw = Number(c.req.query("page") ?? "1");
+  const page = Number.isInteger(pageRaw) && pageRaw >= 1 ? pageRaw : 1;
+  const sizeRaw = Number(c.req.query("pageSize") ?? "25");
+  if (![25, 50, 100].includes(sizeRaw)) {
+    return c.json({ error: '"pageSize" must be one of 25, 50, 100.' }, 400);
+  }
+
+  const shiftsRes = await safeSelect(() =>
+    db.select().from(operatorShiftApprovals).orderBy(desc(operatorShiftApprovals.approvedAt)).limit(500),
+  );
+  const companiesRes = await safeSelect(() =>
+    db.select().from(companyProfiles).orderBy(desc(companyProfiles.updatedAt)).limit(500),
+  );
+  const otpRes = await safeSelect(() =>
+    db.select().from(operatorOtpChallenges).orderBy(desc(operatorOtpChallenges.createdAt)).limit(200),
+  );
+
+  const nowMs = Date.now();
+  const mappedAll = shiftsRes.rows.map((s) => {
+    const derivedStatus: "ACTIVE" | "EXPIRED" | "REVOKED" = s.revokedAt
+      ? "REVOKED"
+      : s.expiresAt.getTime() > nowMs
+        ? "ACTIVE"
+        : "EXPIRED";
+    return {
+      id: s.id,
+      approvalRef: s.approvalRef,
+      serialId: s.serialId,
+      registeredEmail: s.registeredEmail,
+      companyName: s.companyName,
+      facilityLocation: s.facilityLocation,
+      branchCode: s.branchCode,
+      registrationId: s.registrationId,
+      technicianName: s.technicianName,
+      employeeId: s.employeeId,
+      role: s.role,
+      shiftBatchRef: s.shiftBatchRef,
+      hostFingerprint: s.hostFingerprint,
+      status: derivedStatus,
+      approvedAt: iso(s.approvedAt),
+      expiresAt: iso(s.expiresAt),
+      revokedAt: iso(s.revokedAt),
+    };
+  });
+
+  const filtered = mappedAll.filter((s) => {
+    if (statusFilter !== "all" && s.status.toLowerCase() !== statusFilter) return false;
+    if (!q) return true;
+    return [
+      s.approvalRef,
+      s.companyName,
+      s.facilityLocation,
+      s.branchCode ?? "",
+      s.registeredEmail,
+      s.technicianName,
+      s.employeeId,
+    ].some((field) => field.toLowerCase().includes(q));
+  });
+
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / sizeRaw));
+  const offset = (page - 1) * sizeRaw;
+  const shifts = filtered.slice(offset, offset + sizeRaw);
+
+  const since24hMs = nowMs - 24 * 3_600_000;
+  const otpAnomalies = otpRes.rows
+    .filter((ch) => (ch.attempts ?? 0) > 0)
+    .slice(0, 50)
+    .map((ch) => ({
+      id: ch.id,
+      registeredEmail: ch.registeredEmail,
+      companyName: ch.companyName,
+      facilityLocation: ch.facilityLocation,
+      technicianName: ch.technicianName,
+      employeeId: ch.employeeId,
+      attempts: ch.attempts,
+      consumedAt: iso(ch.consumedAt),
+      createdAt: iso(ch.createdAt),
+    }));
+
+  const failedOtpAttempts24h = otpRes.rows
+    .filter((ch) => ch.createdAt.getTime() >= since24hMs)
+    .reduce((sum, ch) => sum + (ch.attempts ?? 0), 0);
+
+  return c.json({
+    summary: {
+      activeShifts: mappedAll.filter((s) => s.status === "ACTIVE").length,
+      totalShifts: mappedAll.length,
+      onboardedCompanies: companiesRes.rows.length,
+      failedOtpAttempts24h,
+    },
+    shifts,
+    companies: companiesRes.rows.map((cp) => ({
+      id: cp.id,
+      serialId: cp.serialId,
+      companyName: cp.companyName,
+      facilityLocation: cp.facilityLocation,
+      branchCode: cp.branchCode,
+      registrationId: cp.registrationId,
+      registeredEmail: cp.registeredEmail,
+      updatedAt: iso(cp.updatedAt),
+    })),
+    otpAnomalies,
+    pagination: {
+      page,
+      pageSize: sizeRaw,
+      offset,
+      returned: shifts.length,
+      total,
+      totalPages,
+      hasMore: offset + shifts.length < total,
+      nextPage: offset + shifts.length < total ? page + 1 : null,
+    },
+    migrationPending: shiftsRes.missing || companiesRes.missing,
+  });
+});
+
+adminRoutes.post("/shifts/:approvalRef/revoke", async (c) => {
+  const admin = await requireStaffPermission("licence:suspend")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const approvalRef = (c.req.param("approvalRef") ?? "").trim().toUpperCase();
+  if (!/^OP-\d{4}-[A-F0-9]{6}$/.test(approvalRef)) {
+    return c.json({ error: "Invalid approvalRef format (expected OP-YYYY-XXXXXX)." }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+  const reason = (body.reason ?? "").trim();
+  if (!reason) {
+    return c.json({ error: "Reason is required to revoke an operator shift (§37)." }, 400);
+  }
+
+  const frame = await requireAuditContext(c);
+  if ("error" in frame) return c.json({ error: frame.error }, frame.status);
+  const db = c.get("db");
+
+  const [existing] = await db
+    .select()
+    .from(operatorShiftApprovals)
+    .where(eq(operatorShiftApprovals.approvalRef, approvalRef))
+    .limit(1);
+
+  if (!existing) {
+    return c.json({ error: `Shift ${approvalRef} was not found.` }, 404);
+  }
+  if (existing.revokedAt) {
+    return c.json({
+      replayed: true,
+      approvalRef,
+      revokedAt: iso(existing.revokedAt),
+      message: `Shift ${approvalRef} was already processed and revoked.`,
+    });
+  }
+
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx
+      .update(operatorShiftApprovals)
+      .set({ revokedAt: now })
+      .where(eq(operatorShiftApprovals.id, existing.id));
+
+    await writeAudit(
+      tx,
+      auditEntry(frame, {
+        action: actionFor(ROUTE.revokeShift),
+        entityType: ENTITY_OPERATOR_SHIFT,
+        entityId: existing.id,
+        previousState: {
+          approvalRef: existing.approvalRef,
+          companyName: existing.companyName,
+          technicianName: existing.technicianName,
+          revokedAt: null,
+        },
+        newState: {
+          approvalRef: existing.approvalRef,
+          companyName: existing.companyName,
+          technicianName: existing.technicianName,
+          revokedAt: now.toISOString(),
+          revokedBy: frame.actorEmail,
+        },
+        reason,
+      }),
+    );
+  });
+
+  return c.json({
+    revoked: true,
+    approvalRef,
+    revokedAt: now.toISOString(),
+  });
+});
+
+adminRoutes.get("/intelligence/summary", async (c) => {
+  const admin = await requirePermission("serial:read")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const summary = await loadIntelligenceData(c.get("db"));
+  return c.json(summary);
+});
+
+adminRoutes.post("/intelligence/playbooks/:playbookId/governance", async (c) => {
+  const admin = await requireStaffPermission("settings:manage")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const playbookId = c.req.param("playbookId");
+  if (!isUuid(playbookId)) {
+    return c.json({ error: "playbookId must be a UUID." }, 400);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    status?: string;
+    reason?: string;
+  };
+  const nextStatus = normalizePlaybookStatus(body.status);
+  if (!nextStatus) {
+    return c.json({ error: "status must be ACTIVE, PINNED, or QUARANTINED." }, 400);
+  }
+  const reason = (body.reason ?? "").trim();
+  if (!reason) {
+    return c.json({ error: "Reason is required for playbook governance changes." }, 400);
+  }
+
+  const frame = await requireAuditContext(c);
+  if ("error" in frame) return c.json({ error: frame.error }, frame.status);
+  const db = c.get("db");
+
+  const [existing] = await db
+    .select()
+    .from(oemPlaybookTelemetry)
+    .where(eq(oemPlaybookTelemetry.id, playbookId))
+    .limit(1);
+
+  if (!existing) {
+    return c.json({ error: "Fleet playbook entry not found." }, 404);
+  }
+
+  const prevStatus = String((existing as { governanceStatus?: string }).governanceStatus ?? "ACTIVE");
+  if (prevStatus === nextStatus && (existing as { governanceNote?: string | null }).governanceNote === reason) {
+    return c.json({
+      replayed: true,
+      playbookId,
+      governanceStatus: prevStatus,
+      message: `Playbook already marked ${prevStatus}.`,
+    });
+  }
+
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx
+      .update(oemPlaybookTelemetry)
+      .set({
+        governanceStatus: nextStatus,
+        governanceNote: reason,
+        governedBy: frame.actorEmail,
+        governedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(oemPlaybookTelemetry.id, playbookId));
+
+    await writeAudit(
+      tx,
+      auditEntry(frame, {
+        action: actionFor(ROUTE.governPlaybook),
+        entityType: ENTITY_OEM_PLAYBOOK,
+        entityId: playbookId,
+        previousState: {
+          compositeKey: existing.compositeKey,
+          strategyId: existing.strategyId,
+          governanceStatus: prevStatus,
+        },
+        newState: {
+          compositeKey: existing.compositeKey,
+          strategyId: existing.strategyId,
+          governanceStatus: nextStatus,
+          governedBy: frame.actorEmail,
+        },
+        reason,
+      }),
+    );
+  });
+
+  return c.json({
+    updated: true,
+    playbookId,
+    governanceStatus: nextStatus,
+    governanceNote: reason,
+    governedBy: frame.actorEmail,
+    governedAt: now.toISOString(),
+  });
+});
+
+function defaultBiRange(): { from: Date; to: Date } {
+  const to = new Date();
+  const from = new Date(to.getTime() - 30 * 86_400_000);
+  return { from, to };
+}
+
+adminRoutes.get("/reports/management", async (c) => {
+  const admin = await requirePermission("report:export")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const fromRaw = (c.req.query("from") ?? "").trim();
+  const toRaw = (c.req.query("to") ?? "").trim();
+  const defaults = defaultBiRange();
+  const from = fromRaw ? parseReportDate(fromRaw, false) : defaults.from;
+  const to = toRaw ? parseReportDate(toRaw, true) : defaults.to;
+  if (!from || !to) {
+    return c.json({ error: "from and to must be ISO dates." }, 400);
+  }
+  const bi = await loadManagementBiData(c.get("db"), from, to);
+  return c.json({
+    actor: admin.email,
+    ...bi,
+  });
+});
+
+adminRoutes.get("/reports/management/export", async (c) => {
+  const admin = await requirePermission("report:export")(c);
+  if ("error" in admin) return c.json({ error: admin.error }, admin.status);
+  const pack = (c.req.query("pack") ?? "executive_summary").trim().toLowerCase();
+  if (!["executive_summary", "commercial", "ai_roi", "oem_upgrade", "shifts"].includes(pack)) {
+    return c.json(
+      { error: "pack must be executive_summary, commercial, ai_roi, oem_upgrade, or shifts." },
+      400,
+    );
+  }
+
+  const fromRaw = (c.req.query("from") ?? "").trim();
+  const toRaw = (c.req.query("to") ?? "").trim();
+  const defaults = defaultBiRange();
+  const from = fromRaw ? parseReportDate(fromRaw, false) : defaults.from;
+  const to = toRaw ? parseReportDate(toRaw, true) : defaults.to;
+  if (!from || !to) {
+    return c.json({ error: "from and to must be ISO dates." }, 400);
+  }
+
+  const frame = await requireAuditContext(c);
+  if ("error" in frame) return c.json({ error: frame.error }, frame.status);
+
+  const db = c.get("db");
+  const bi = await loadManagementBiData(db, from, to);
+  const { csv, filename } = managementPackCsv(pack, bi);
+
+  await db.transaction(async (tx) => {
+    await writeAudit(
+      tx,
+      auditEntry(frame, {
+        action: actionFor(ROUTE.exportManagementReport),
+        entityType: ENTITY_MANAGEMENT_EXPORT,
+        entityId: AGGREGATE_ENTITY_ID,
+        previousState: null,
+        newState: {
+          actor: frame.actorEmail,
+          pack,
+          format: "csv",
+          from: from.toISOString(),
+          to: to.toISOString(),
+          generatedAt: new Date().toISOString(),
+        },
+      }),
+    );
+  });
+
+  return c.body(csv, 200, {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": `attachment; filename="${filename}"`,
   });
 });
 

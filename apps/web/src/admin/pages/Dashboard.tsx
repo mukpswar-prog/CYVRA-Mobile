@@ -14,18 +14,22 @@
  */
 import { useCallback, useMemo } from "react";
 import type { SerialQueryState } from "../client";
+import { FleetPulseSection } from "../components/FleetPulse";
 import { Notice, Spinner } from "../components/kit";
 import { KpiStrip, NeedsAction } from "../licences/Kpis";
 import { KPIS, QUEUE, useServerTotals } from "../licences/totals";
-import { useSessionState } from "../shell/session";
+import { useSessionState, type PageId } from "../shell/session";
 
 const ALL_TOTALS = [...KPIS, ...QUEUE];
 
 export function DashboardPage({
   onGoToLicences,
+  onNavigate,
 }: {
   /** A KPI or queue click lands in the registry with that filter applied. */
   onGoToLicences: (patch: Partial<SerialQueryState>) => void;
+  /** Optional Phase 2 cross-section navigation from the v3.0.0 Fleet & AI Pulse row. */
+  onNavigate?: (page: PageId) => void;
 }) {
   const { session, status } = useSessionState();
   const totals = useServerTotals(ALL_TOTALS);
@@ -115,6 +119,8 @@ export function DashboardPage({
           </section>
         </div>
       </div>
+
+      <FleetPulseSection onNavigate={onNavigate} />
     </div>
   );
 }

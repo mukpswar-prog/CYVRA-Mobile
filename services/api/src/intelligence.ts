@@ -1,6 +1,10 @@
 import { desc, sql } from "drizzle-orm";
 import { Hono } from "hono";
-import { oemPlaybookTelemetry } from "@cyvra/database/schema";
+import {
+  aiDiagnosisLogs,
+  aiSelfHealEvents,
+  oemPlaybookTelemetry,
+} from "@cyvra/database/schema";
 import { sha256Hex } from "./crypto";
 import type { Database } from "./db";
 import type { Env } from "./env";
@@ -40,7 +44,7 @@ export const ALLOWED_SAFE_ACTIONS = new Set([
   "RECOVER_ADB_SESSION",
 ]);
 
-const ALLOWED_OEM_FAMILIES = new Set([
+export const ALLOWED_OEM_FAMILIES = new Set([
   "SAMSUNG_ONEUI",
   "OPLUS_COLOROS",
   "XIAOMI_HYPEROS",
@@ -52,7 +56,7 @@ const ALLOWED_OEM_FAMILIES = new Set([
   "GENERIC_AOSP",
 ]);
 
-const ALLOWED_TASK_TYPES = new Set([
+export const ALLOWED_TASK_TYPES = new Set([
   "AUDIO_PROBE",
   "ACCOUNTS_INTENT",
   "DEV_OPTIONS_INTENT",
@@ -74,7 +78,7 @@ export function containsForbiddenPii(value: unknown): boolean {
 /**
  * Curated fleet-verified multi-OEM baseline playbooks shipped to every workstation.
  */
-const FLEET_SEED_ENTRIES = [
+export const FLEET_SEED_ENTRIES = [
   {
     oemFamily: "OPLUS_COLOROS",
     manufacturer: "OPPO",
@@ -245,10 +249,12 @@ export const intelligenceRoutes = new Hono<{ Bindings: Env; Variables: Variables
 /**
  * GET /v1/intelligence/playbooks
  * Serves signed fleet-verified OEM playbooks for CYVRA workstations (Zero PII).
+ * Respects admin governance (QUARANTINED excluded, PINNED prioritized).
  */
 intelligenceRoutes.get("/intelligence/playbooks", async (c) => {
   const db = c.get("db");
-  const dbEntries: typeof FLEET_SEED_ENTRIES = [];
+  const dbEntries: Array<(typeof FLEET_SEED_ENTRIES)[number] & { pinned?: boolean }> = [];
+  const quarantinedKeys = new Set<string>();
 
   try {
     const rows = await db
@@ -258,11 +264,17 @@ intelligenceRoutes.get("/intelligence/playbooks", async (c) => {
       .limit(150);
 
     for (const row of rows) {
+      const gov = String((row as { governanceStatus?: string }).governanceStatus ?? "ACTIVE").toUpperCase();
+      const key = `${row.oemFamily}|${row.manufacturer.toUpperCase()}|${row.modelFamily.toUpperCase()}|${row.androidApi}|${row.taskType}|${row.strategyId}`;
+      if (gov === "QUARANTINED") {
+        quarantinedKeys.add(key);
+        continue;
+      }
       if (
         ALLOWED_STRATEGY_IDS.has(row.strategyId) &&
         ALLOWED_OEM_FAMILIES.has(row.oemFamily) &&
         ALLOWED_TASK_TYPES.has(row.taskType) &&
-        row.successes > row.failures
+        (gov === "PINNED" || row.successes > row.failures)
       ) {
         dbEntries.push({
           oemFamily: row.oemFamily,
@@ -275,23 +287,29 @@ intelligenceRoutes.get("/intelligence/playbooks", async (c) => {
           errorSignature: row.errorSignature,
           successes: row.successes,
           failures: row.failures,
+          pinned: gov === "PINNED",
         });
       }
     }
   } catch {
-    // Graceful degradation if migration 0011 hasn't been applied to Neon yet
+    // Graceful degradation if migration 0011/0013 hasn't been applied to Neon yet
   }
 
-  const mergedMap = new Map<string, (typeof FLEET_SEED_ENTRIES)[number]>();
+  const mergedMap = new Map<string, (typeof FLEET_SEED_ENTRIES)[number] & { pinned?: boolean }>();
   for (const entry of [...FLEET_SEED_ENTRIES, ...dbEntries]) {
-    const key = `${entry.oemFamily}|${entry.manufacturer}|${entry.modelFamily}|${entry.androidApi}|${entry.taskType}|${entry.strategyId}`;
+    const key = `${entry.oemFamily}|${entry.manufacturer.toUpperCase()}|${entry.modelFamily.toUpperCase()}|${entry.androidApi}|${entry.taskType}|${entry.strategyId}`;
+    if (quarantinedKeys.has(key)) continue;
     const existing = mergedMap.get(key);
-    if (!existing || entry.successes > existing.successes) {
+    const isPinned = (entry as { pinned?: boolean }).pinned === true;
+    const existingPinned = existing?.pinned === true;
+    if (!existing || (isPinned && !existingPinned) || (isPinned === existingPinned && entry.successes > existing.successes)) {
       mergedMap.set(key, entry);
     }
   }
 
-  const entries = Array.from(mergedMap.values());
+  const entries = Array.from(mergedMap.values())
+    .sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true) || b.successes - a.successes)
+    .map(({ pinned: _p, ...rest }) => rest);
   const playbookVersion = `fleet-v3.0.0-${entries.length}`;
   const catalogSha256 = await sha256Hex(JSON.stringify(entries));
 
@@ -305,11 +323,14 @@ intelligenceRoutes.get("/intelligence/playbooks", async (c) => {
 
 /**
  * POST /v1/intelligence/telemetry
- * Ingests strictly anonymized, Zero-PII strategy execution statistics into Neon DB.
+ * Ingests strictly anonymized, Zero-PII strategy execution statistics and optional
+ * step-by-step self-healing traces into Neon DB.
  */
 intelligenceRoutes.post("/intelligence/telemetry", async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
     records?: Array<Record<string, unknown>>;
+    healingEvents?: Array<Record<string, unknown>>;
+    appVersion?: string;
   } | null;
 
   if (!body || !Array.isArray(body.records)) {
@@ -317,6 +338,9 @@ intelligenceRoutes.post("/intelligence/telemetry", async (c) => {
   }
   if (body.records.length > 100) {
     return c.json({ error: "At most 100 telemetry records per sync batch." }, 400);
+  }
+  if (body.healingEvents && (!Array.isArray(body.healingEvents) || body.healingEvents.length > 50)) {
+    return c.json({ error: "At most 50 healingEvents per sync batch." }, 400);
   }
 
   // Strict Zero-PII & signed strategy enforcement
@@ -380,7 +404,63 @@ intelligenceRoutes.post("/intelligence/telemetry", async (c) => {
     });
   }
 
+  const appVersion = String(body.appVersion ?? "3.0.0").trim().slice(0, 24) || "3.0.0";
+  const validatedHealing: Array<{
+    oemFamily: string;
+    manufacturer: string;
+    modelFamily: string;
+    androidApi: number;
+    oemSkinMajor: number;
+    taskType: string;
+    failedStrategyId: string | null;
+    winningStrategyId: string | null;
+    recovered: boolean;
+    errorSignature: string;
+    summary: string;
+    latencyMs: number;
+    appVersion: string;
+  }> = [];
+
+  for (const raw of body.healingEvents ?? []) {
+    if (
+      containsForbiddenPii(raw.manufacturer) ||
+      containsForbiddenPii(raw.modelFamily) ||
+      containsForbiddenPii(raw.errorSignature) ||
+      containsForbiddenPii(raw.summary)
+    ) {
+      return c.json({ error: "REJECTED_PII: Self-healing payload must never contain emails, IMEIs, or serial numbers." }, 400);
+    }
+
+    const oemFamily = String(raw.oemFamily ?? "");
+    const taskType = String(raw.taskType ?? "");
+    if (!ALLOWED_OEM_FAMILIES.has(oemFamily) || !ALLOWED_TASK_TYPES.has(taskType)) {
+      continue;
+    }
+
+    const failedRaw = typeof raw.failedStrategyId === "string" ? raw.failedStrategyId.trim() : "";
+    const winningRaw = typeof raw.winningStrategyId === "string" ? raw.winningStrategyId.trim() : "";
+    const failedStrategyId = failedRaw && ALLOWED_STRATEGY_IDS.has(failedRaw) ? failedRaw : null;
+    const winningStrategyId = winningRaw && ALLOWED_STRATEGY_IDS.has(winningRaw) ? winningRaw : null;
+
+    validatedHealing.push({
+      oemFamily,
+      manufacturer: String(raw.manufacturer ?? "Unknown").trim().slice(0, 32) || "Unknown",
+      modelFamily: String(raw.modelFamily ?? "UNKNOWN").trim().toUpperCase().slice(0, 12) || "UNKNOWN",
+      androidApi: Math.max(26, Math.min(45, Number(raw.androidApi) || 34)),
+      oemSkinMajor: Math.max(0, Math.min(99, Number(raw.oemSkinMajor) || 0)),
+      taskType,
+      failedStrategyId,
+      winningStrategyId,
+      recovered: raw.recovered !== false && winningStrategyId !== null,
+      errorSignature: String(raw.errorSignature ?? "NONE").trim().slice(0, 160) || "NONE",
+      summary: String(raw.summary ?? "").trim().slice(0, 300),
+      latencyMs: Math.max(0, Math.min(600000, Number(raw.latencyMs) || 0)),
+      appVersion,
+    });
+  }
+
   let persisted = 0;
+  let healingPersisted = 0;
   const db = c.get("db");
   try {
     for (const row of validated) {
@@ -399,13 +479,19 @@ intelligenceRoutes.post("/intelligence/telemetry", async (c) => {
         });
       persisted++;
     }
+    if (validatedHealing.length > 0) {
+      await db.insert(aiSelfHealEvents).values(validatedHealing);
+      healingPersisted = validatedHealing.length;
+    }
   } catch {
-    // Do not break client sync if migration hasn't run yet
+    // Do not break client sync if migration 0011/0013 hasn't run yet
   }
 
   return c.json({
     accepted: validated.length,
     persisted,
+    healingAccepted: validatedHealing.length,
+    healingPersisted,
     zeroPiiEnforced: true,
   });
 });
@@ -449,9 +535,34 @@ intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
     operatorQuestion: String(body.operatorQuestion ?? "").slice(0, 300),
   };
 
+  const startMs = Date.now();
+  const db = c.get("db");
+
+  async function recordDiagnosis(result: DiagnosisOutput, modelUsed: string) {
+    try {
+      await db.insert(aiDiagnosisLogs).values({
+        oemFamily: input.oemFamily,
+        oemSkinName: input.oemSkinName,
+        oemSkinVersion: input.oemSkinVersion,
+        androidApi: input.androidApi,
+        errorSignature: input.errorSignature,
+        operatorQuestion: input.operatorQuestion,
+        headline: result.headline.slice(0, 200),
+        source: result.source,
+        modelUsed,
+        confidencePercent: result.confidencePercent,
+        latencyMs: Math.max(0, Date.now() - startMs),
+        safeActions: result.safeActions,
+      });
+    } catch {
+      // Non-blocking: never fail operator Ask CYVRA AI guidance if migration 0013 is pending
+    }
+  }
+
   const fallback = buildDeterministicDiagnosis(input);
   const apiKey = c.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
+    await recordDiagnosis(fallback, "deterministic-oem-engine");
     return c.json(fallback);
   }
 
@@ -467,6 +578,7 @@ intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
     ].join("\n");
 
     let text: string | undefined;
+    let winningModel = "deterministic-oem-engine";
     for (const model of GEMINI_COPILOT_MODELS) {
       const geminiResp = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
@@ -499,18 +611,22 @@ intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
       const candidateText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text;
       if (candidateText) {
         text = candidateText;
+        winningModel = model;
         break;
       }
     }
 
-    if (!text) return c.json(fallback);
+    if (!text) {
+      await recordDiagnosis(fallback, "deterministic-oem-engine");
+      return c.json(fallback);
+    }
 
     const parsed = JSON.parse(text) as Partial<DiagnosisOutput>;
     const filteredActions = Array.isArray(parsed.safeActions)
       ? parsed.safeActions.filter((id): id is string => typeof id === "string" && ALLOWED_SAFE_ACTIONS.has(id))
       : [];
 
-    return c.json({
+    const responsePayload: DiagnosisOutput = {
       headline: typeof parsed.headline === "string" && parsed.headline.trim() ? parsed.headline.trim() : fallback.headline,
       plainEnglishRootCause:
         typeof parsed.plainEnglishRootCause === "string" && parsed.plainEnglishRootCause.trim()
@@ -530,8 +646,11 @@ intelligenceRoutes.post("/intelligence/diagnose", async (c) => {
           ? Math.max(70, Math.min(99, Math.round(parsed.confidencePercent)))
           : 94,
       source: "CLOUD_GEMINI_COPILOT",
-    });
+    };
+    await recordDiagnosis(responsePayload, winningModel);
+    return c.json(responsePayload);
   } catch {
+    await recordDiagnosis(fallback, "deterministic-oem-engine");
     return c.json(fallback);
   }
 });

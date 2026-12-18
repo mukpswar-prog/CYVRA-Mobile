@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   index,
   integer,
   jsonb,
@@ -214,6 +215,9 @@ export const auditActionEnum = pgEnum("audit_action_enum", [
    * log exists to keep.
    */
   "LICENCE_REQUESTED",
+  /** Phase 2 Admin Console: remote customer 12h OTP shift revocation & AI playbook governance. */
+  "SHIFT_REVOKED",
+  "PLAYBOOK_GOVERNANCE_UPDATED",
 ]);
 
 export const users = pgTable(
@@ -830,6 +834,10 @@ export const oemPlaybookTelemetry = pgTable(
     successes: integer("successes").notNull().default(0),
     failures: integer("failures").notNull().default(0),
     avgLatencyMs: integer("avg_latency_ms").notNull().default(0),
+    governanceStatus: text("governance_status").notNull().default("ACTIVE"),
+    governanceNote: text("governance_note"),
+    governedBy: text("governed_by"),
+    governedAt: timestamp("governed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -840,6 +848,71 @@ export const oemPlaybookTelemetry = pgTable(
   (table) => [
     uniqueIndex("uq_oem_playbook_composite_key").on(table.compositeKey),
     index("idx_oem_playbook_family_task").on(table.oemFamily, table.taskType),
+  ],
+);
+
+/**
+ * Zero-PII log of every Ask CYVRA AI diagnostic call (`POST /v1/intelligence/diagnose`).
+ * Feeds the CYVORIQ Admin Command Center and OEM R&D Backlog.
+ */
+export const aiDiagnosisLogs = pgTable(
+  "ai_diagnosis_logs",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    oemFamily: text("oem_family").notNull(),
+    oemSkinName: text("oem_skin_name").notNull(),
+    oemSkinVersion: text("oem_skin_version").notNull(),
+    androidApi: integer("android_api").notNull(),
+    errorSignature: text("error_signature").notNull(),
+    operatorQuestion: text("operator_question").notNull().default(""),
+    headline: text("headline").notNull(),
+    source: text("source").notNull(),
+    modelUsed: text("model_used").notNull(),
+    confidencePercent: integer("confidence_percent").notNull().default(90),
+    latencyMs: integer("latency_ms").notNull().default(0),
+    safeActions: jsonb("safe_actions").$type<string[]>().notNull().default([]),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_ai_diagnosis_created_at").on(table.createdAt),
+    index("idx_ai_diagnosis_oem_api").on(table.oemFamily, table.androidApi),
+  ],
+);
+
+/**
+ * Zero-PII trace of individual workstation self-healing mitigations
+ * (`Failed Strategy -> Winning Fallback Strategy`) and unmitigated R&D failures.
+ */
+export const aiSelfHealEvents = pgTable(
+  "ai_self_heal_events",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    oemFamily: text("oem_family").notNull(),
+    manufacturer: text("manufacturer").notNull(),
+    modelFamily: text("model_family").notNull(),
+    androidApi: integer("android_api").notNull(),
+    oemSkinMajor: integer("oem_skin_major").notNull().default(0),
+    taskType: text("task_type").notNull(),
+    failedStrategyId: text("failed_strategy_id"),
+    winningStrategyId: text("winning_strategy_id"),
+    recovered: boolean("recovered").notNull().default(true),
+    errorSignature: text("error_signature").notNull().default("NONE"),
+    summary: text("summary").notNull().default(""),
+    latencyMs: integer("latency_ms").notNull().default(0),
+    appVersion: text("app_version").notNull().default("3.0.0"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_ai_self_heal_created_at").on(table.createdAt),
+    index("idx_ai_self_heal_oem_task").on(
+      table.oemFamily,
+      table.androidApi,
+      table.taskType,
+    ),
   ],
 );
 
@@ -940,5 +1013,7 @@ export type StaffOperatorRow = typeof staffOperators.$inferSelect;
 export type PaymentRow = typeof payments.$inferSelect;
 export type AuditEventRow = typeof auditEvents.$inferSelect;
 export type OemPlaybookTelemetryRow = typeof oemPlaybookTelemetry.$inferSelect;
+export type AiDiagnosisLogRow = typeof aiDiagnosisLogs.$inferSelect;
+export type AiSelfHealEventRow = typeof aiSelfHealEvents.$inferSelect;
 export type CompanyProfileRow = typeof companyProfiles.$inferSelect;
 export type OperatorShiftApprovalRow = typeof operatorShiftApprovals.$inferSelect;

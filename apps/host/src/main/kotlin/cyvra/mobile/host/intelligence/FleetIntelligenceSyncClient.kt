@@ -55,11 +55,19 @@ class FleetIntelligenceSyncClient(
             !ZeroPiiGuard.containsPii(it.manufacturer) && !ZeroPiiGuard.containsPii(it.modelFamily)
         }
 
+        val healingOutbound = engine.recentHealingEvents(50).filter {
+            !ZeroPiiGuard.containsPii(it.manufacturer) &&
+                !ZeroPiiGuard.containsPii(it.modelFamily) &&
+                !ZeroPiiGuard.containsPii(it.errorSignature) &&
+                !ZeroPiiGuard.containsPii(it.summary)
+        }
+
         var uploaded = 0
-        if (outbound.isNotEmpty()) {
+        if (outbound.isNotEmpty() || healingOutbound.isNotEmpty()) {
             val uploadBody = buildJsonObject {
-                put("schemaVersion", "cyvra.fleet.telemetry.v1")
+                put("schemaVersion", "cyvra.fleet.telemetry.v2")
                 put("catalogVersion", SignedPlaybookCatalog.CATALOG_VERSION)
+                put("appVersion", "3.0.0")
                 put("records", buildJsonArray {
                     outbound.take(100).forEach { rec ->
                         add(buildJsonObject {
@@ -74,6 +82,24 @@ class FleetIntelligenceSyncClient(
                             put("successes", rec.successes)
                             put("failures", rec.failures)
                             put("avgLatencyMs", rec.avgLatencyMs)
+                        })
+                    }
+                })
+                put("healingEvents", buildJsonArray {
+                    healingOutbound.take(50).forEach { ev ->
+                        add(buildJsonObject {
+                            put("oemFamily", ev.oemFamily.name)
+                            put("manufacturer", ev.manufacturer)
+                            put("modelFamily", ev.modelFamily)
+                            put("androidApi", ev.androidApi)
+                            put("oemSkinMajor", ev.oemSkinMajor)
+                            put("taskType", ev.taskType.name)
+                            ev.failedStrategyId?.let { put("failedStrategyId", it) }
+                            put("winningStrategyId", ev.winningStrategyId)
+                            put("recovered", ev.recovered)
+                            put("errorSignature", ZeroPiiGuard.sanitizeErrorSignature(ev.errorSignature))
+                            put("summary", ZeroPiiGuard.sanitizeErrorSignature(ev.summary))
+                            put("latencyMs", ev.latencyMs)
                         })
                     }
                 })

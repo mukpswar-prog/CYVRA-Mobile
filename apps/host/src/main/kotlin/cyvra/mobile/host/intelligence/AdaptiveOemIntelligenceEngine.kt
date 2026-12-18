@@ -25,6 +25,13 @@ data class SelfHealingEvent(
     val winningStrategyId: String,
     val errorSignature: String,
     val summary: String,
+    val oemFamily: OemFamily = OemFamily.GENERIC_AOSP,
+    val manufacturer: String = "Unknown",
+    val modelFamily: String = "UNKNOWN",
+    val androidApi: Int = 34,
+    val oemSkinMajor: Int = 0,
+    val latencyMs: Long = 0L,
+    val recovered: Boolean = true,
 )
 
 @Serializable
@@ -181,6 +188,13 @@ class AdaptiveOemIntelligenceEngine(
                             winningStrategyId = strategyId,
                             errorSignature = firstFail.second,
                             summary = "Auto-recovered ${taskType.name.lowercase().replace('_', ' ')}: switched from ${firstFail.first} to $strategyId and learned rule locally.",
+                            oemFamily = fingerprint.oemFamily,
+                            manufacturer = fingerprint.manufacturer,
+                            modelFamily = fingerprint.modelFamily,
+                            androidApi = fingerprint.androidApi,
+                            oemSkinMajor = fingerprint.oemSkinMajor,
+                            latencyMs = elapsed,
+                            recovered = true,
                         ),
                     )
                 }
@@ -202,6 +216,28 @@ class AdaptiveOemIntelligenceEngine(
                     errorSignature = errSig,
                 )
             }
+        }
+
+        if (failed.isNotEmpty()) {
+            val firstFail = failed.first()
+            addHealingEvent(
+                SelfHealingEvent(
+                    timestampUtc = Instant.now().toString(),
+                    oemLabel = "${fingerprint.manufacturer} ${fingerprint.model} (${fingerprint.oemSkinName} · API ${fingerprint.androidApi})",
+                    taskType = taskType,
+                    failedStrategyId = firstFail.first,
+                    winningStrategyId = "UNMITIGATED",
+                    errorSignature = firstFail.second,
+                    summary = "All ${failed.size} signed strategies failed for ${taskType.name.lowercase().replace('_', ' ')} on ${fingerprint.oemSkinName} (API ${fingerprint.androidApi}). Escalated to R&D backlog.",
+                    oemFamily = fingerprint.oemFamily,
+                    manufacturer = fingerprint.manufacturer,
+                    modelFamily = fingerprint.modelFamily,
+                    androidApi = fingerprint.androidApi,
+                    oemSkinMajor = fingerprint.oemSkinMajor,
+                    latencyMs = 0L,
+                    recovered = false,
+                ),
+            )
         }
 
         return SelfHealingAttemptResult(
